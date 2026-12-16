@@ -16,6 +16,9 @@ pub struct SessionRecord {
     pub context_manifest: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// Directorio efectivo (worktree) cuando difiere de `workspace_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<PathBuf>,
 }
 
 pub fn now_ms() -> u64 {
@@ -116,6 +119,7 @@ mod tests {
             task: None,
             context_manifest: None,
             pid: Some(123),
+            working_directory: None,
         };
         let second = SessionRecord {
             timestamp_ms: 2000,

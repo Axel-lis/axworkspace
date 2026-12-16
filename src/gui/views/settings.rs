@@ -324,6 +324,65 @@ impl GuiApp {
             .err()
             .map(|error| format!("{error:#}"));
 
+        // Guardado siempre accesible: footer fijo fuera del scroll de formularios.
+        egui::Panel::bottom("wsx_settings_footer").show(ui, |ui| {
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if dirty {
+                    widgets::badge(ui, "Cambios sin guardar", theme::WARN);
+                } else {
+                    widgets::badge(ui, "Sin cambios", theme::SUCCESS);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::action_button(
+                        ui,
+                        Some(Icon::Check),
+                        "Guardar cambios",
+                        ButtonKind::Primary,
+                        dirty,
+                        0.0,
+                        "Valida y confirma antes de escribir config.toml (temporal + config.toml.bak)",
+                    )
+                    .clicked()
+                    {
+                        if let Some(error) = &validation_error {
+                            self.set_status(
+                                format!("Revisá la configuración antes de guardar: {error}"),
+                                true,
+                            );
+                        } else if dirty {
+                            self.pending_confirmation =
+                                Some(PendingConfirmation::SaveSettings);
+                        } else {
+                            self.set_status("No hay cambios para guardar.", false);
+                        }
+                    }
+                    if widgets::action_button(
+                        ui,
+                        Some(Icon::History),
+                        "Revertir cambios",
+                        ButtonKind::Ghost,
+                        dirty,
+                        0.0,
+                        "Descarta los cambios del formulario y vuelve a la configuración guardada",
+                    )
+                    .clicked()
+                    {
+                        self.settings_draft = SettingsDraft::from_config(&self.cfg);
+                        self.set_status(
+                            "Formulario revertido a la configuración guardada.",
+                            false,
+                        );
+                    }
+                });
+            });
+            if let Some(error) = &validation_error {
+                ui.colored_label(theme::ERROR, format!("Validación: {error}"));
+            }
+            ui.add_space(4.0);
+        });
+
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
@@ -803,58 +862,6 @@ impl GuiApp {
                     );
                 });
                 ui.add_space(10.0);
-
-                widgets::show_card(ui, theme::SURFACE, dirty, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if dirty {
-                            widgets::badge(ui, "Cambios sin guardar", theme::WARN);
-                        } else {
-                            widgets::badge(ui, "Sin cambios", theme::SUCCESS);
-                        }
-                        if widgets::action_button(
-                            ui,
-                            Some(Icon::History),
-                            "Revertir cambios",
-                            ButtonKind::Ghost,
-                            dirty,
-                            0.0,
-                            "Descarta los cambios del formulario y vuelve a la configuración guardada",
-                        )
-                        .clicked()
-                        {
-                            self.settings_draft = SettingsDraft::from_config(&self.cfg);
-                            self.set_status("Formulario revertido a la configuración guardada.", false);
-                        }
-                        if widgets::action_button(
-                            ui,
-                            Some(Icon::Check),
-                            "Guardar cambios",
-                            ButtonKind::Primary,
-                            dirty,
-                            0.0,
-                            "Valida y confirma antes de escribir config.toml",
-                        )
-                        .clicked()
-                        {
-                            if let Some(error) = &validation_error {
-                                self.set_status(format!("Revisá la configuración antes de guardar: {error}"), true);
-                            } else if dirty {
-                                self.pending_confirmation = Some(PendingConfirmation::SaveSettings);
-                            } else {
-                                self.set_status("No hay cambios para guardar.", false);
-                            }
-                        }
-                    });
-                    if let Some(error) = &validation_error {
-                        ui.add_space(4.0);
-                        ui.colored_label(theme::ERROR, format!("Validación: {error}"));
-                    }
-                    ui.label(
-                        RichText::new("Guardar escribe un temporal, deja config.toml.bak y reemplaza config.toml de forma segura.")
-                            .small()
-                            .color(theme::TEXT_FAINT),
-                    );
-                });
 
                 ui.add_space(10.0);
                 egui::CollapsingHeader::new("Avanzado")

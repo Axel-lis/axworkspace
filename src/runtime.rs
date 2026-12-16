@@ -150,6 +150,35 @@ fn ps_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// Entrecomilla un argumento para `Start-Process -ArgumentList` en PS 5.1, que une el
+/// array con espacios SIN entrecomillar: un prompt con espacios llegaba partido en
+/// varios argv (OpenCode lo interpretaba como rutas de proyecto y moría al instante).
+/// Escapa comillas y barras antes de comilla/final según la regla CRT de Windows.
+#[cfg(windows)]
+fn ps_native_arg(value: &str) -> String {
+    if !(value.contains(' ') || value.contains('\t') || value.contains('"')) {
+        return value.to_owned();
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if matches!(chars.peek(), Some('"') | None) {
+                    out.push_str("\\\\");
+                } else {
+                    out.push('\\');
+                }
+            }
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(windows)]
 fn spawn_via_powershell(
     executable: &Path,
@@ -174,14 +203,25 @@ fn spawn_via_powershell(
         {
             let mut line = format!("\"{}\"", executable.display());
             for arg in args {
+                // cmd.exe interpreta comillas/% fuera de un quoting perfecto: en esta
+                // rama (shims .cmd/.bat) se neutraliza la entrada del usuario.
+                let safe: String = arg
+                    .chars()
+                    .map(|c| match c {
+                        '"' => '\'',
+                        '%' => ' ',
+                        '\r' | '\n' => ' ',
+                        other => other,
+                    })
+                    .collect();
                 line.push(' ');
-                line.push_str(&format!("\"{arg}\""));
+                line.push_str(&format!("\"{safe}\""));
             }
             (PathBuf::from("cmd.exe"), vec!["/C".to_owned(), line])
         } else {
             (
                 executable.to_path_buf(),
-                args.iter().map(|a| (*a).to_owned()).collect(),
+                args.iter().map(|a| ps_native_arg(a)).collect(),
             )
         };
 
@@ -357,6 +397,15 @@ mod tests {
             RuntimeKind::Opencode
         );
         assert!(resolve_runtime_name("otro").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ps_native_arg_quotes_spaces_and_quotes() {
+        assert_eq!(ps_native_arg("--prompt"), "--prompt");
+        assert_eq!(ps_native_arg("hello world"), "\"hello world\"");
+        assert_eq!(ps_native_arg("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(ps_native_arg("a b\\"), "\"a b\\\\\"");
     }
 
     #[cfg(windows)]

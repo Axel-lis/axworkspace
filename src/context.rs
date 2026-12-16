@@ -27,6 +27,25 @@ impl std::fmt::Display for Complexity {
     }
 }
 
+impl Complexity {
+    /// Directiva operativa entregada al runtime en el prompt inicial.
+    /// OpenCode no expone un parámetro nativo de esfuerzo por sesión: esto es
+    /// contexto entregado (texto), no una garantía de comportamiento del modelo.
+    pub fn directive(self) -> &'static str {
+        match self {
+            Self::Fast => {
+                "priorizar velocidad de respuesta: cambios mínimos, sin explorar más allá de lo necesario para la tarea"
+            }
+            Self::Standard => {
+                "equilibrar velocidad y thoroughness: verificar lo tocado y respetar convenciones del proyecto"
+            }
+            Self::Deep => {
+                "profundizar: analizar impactos, casos borde y verificar con pruebas antes de concluir"
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
@@ -109,6 +128,12 @@ pub struct ContextManifest {
     pub complexity: Complexity,
     pub profile: Profile,
     pub working_directory: PathBuf,
+    /// Worktree efectivo elegido para la sesión, si difiere del checkout principal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<PathBuf>,
+    /// Prompt inicial que se entrega al runtime al lanzar (vacío en manifiestos legacy).
+    #[serde(default)]
+    pub initial_prompt: String,
     pub instructions: Vec<String>,
     pub skills: SkillSelection,
     pub mcp_servers: McpSelection,
@@ -150,7 +175,25 @@ fn runtime_config_path(cfg: &Config, runtime: RuntimeKind) -> Option<PathBuf> {
     }
 }
 
-/// Resuelve el manifiesto de contexto para un workspace existente.
+fn same_path(a: &Path, b: &Path) -> bool {
+    fn norm(p: &Path) -> String {
+        let replaced = p.to_string_lossy().replace('/', "\\");
+        let trimmed = trimmed_end(replaced);
+        // Windows: rutas case-insensitive. En otros sistemas, distinguir mayúsculas.
+        if cfg!(windows) {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed
+        }
+    }
+    fn trimmed_end(s: String) -> String {
+        s.trim_end_matches('\\').to_owned()
+    }
+    norm(a) == norm(b)
+}
+
+/// Resuelve el manifiesto de contexto para un workspace existente (checkout principal).
+#[allow(dead_code)] // API usada por tests; producción usa resolve_context_in.
 pub fn resolve_context(
     cfg: &Config,
     workspace_name: &str,
@@ -158,6 +201,21 @@ pub fn resolve_context(
     task: Option<String>,
     complexity: Complexity,
     profile: Profile,
+) -> Result<ContextManifest> {
+    resolve_context_in(cfg, workspace_name, runtime, task, complexity, profile, None)
+}
+
+/// Como [`resolve_context`], pero con directorio efectivo opcional: un worktree real
+/// del workspace (verificado contra `git worktree list`, solo lectura). Las skills se
+/// resuelven contra el proyecto principal, así el worktree las hereda.
+pub fn resolve_context_in(
+    cfg: &Config,
+    workspace_name: &str,
+    runtime: RuntimeKind,
+    task: Option<String>,
+    complexity: Complexity,
+    profile: Profile,
+    effective_dir: Option<&Path>,
 ) -> Result<ContextManifest> {
     let workspaces = scan_workspaces(cfg)?;
     let workspace = workspaces
@@ -170,6 +228,33 @@ pub fn resolve_context(
                     .is_some_and(|alias| alias.eq_ignore_ascii_case(workspace_name))
         })
         .with_context(|| format!("workspace no encontrado: {workspace_name}"))?;
+
+    let working_directory = match effective_dir {
+        None => workspace.path.clone(),
+        Some(dir) => {
+            let known = crate::registry::list_worktrees(&workspace.path, false);
+            match known.iter().find(|wt| same_path(&wt.path, dir)) {
+                Some(wt) if wt.prunable || !wt.path.is_dir() => {
+                    anyhow::bail!(
+                        "directorio efectivo prunable o inexistente (Git lo reporta pero la ruta no está): {}",
+                        wt.path.display()
+                    );
+                }
+                // Se usa la ruta tal como la reporta Git (canónica), no la del usuario:
+                // cierra variantes con .., symlinks o mayúsculas distintas.
+                Some(wt) => wt.path.clone(),
+                None => {
+                    anyhow::bail!(
+                        "directorio efectivo no es un worktree del workspace {}: {}",
+                        workspace.name,
+                        dir.display()
+                    );
+                }
+            }
+        }
+    };
+    let worktree_path = (!same_path(&working_directory, &workspace.path))
+        .then(|| working_directory.clone());
 
     let skills = scan_skills(cfg)?;
     let mut required = vec![];
@@ -269,8 +354,18 @@ pub fn resolve_context(
             workspace.name,
             workspace.path.display()
         ),
-        format!("Runtime: {runtime}; perfil operativo: {profile}; complejidad: {complexity}."),
     ];
+    if let Some(wt) = &worktree_path {
+        instructions.push(format!(
+            "Directorio efectivo de esta sesión: {} (worktree del workspace; el proyecto principal es {}).",
+            wt.display(),
+            workspace.path.display()
+        ));
+    }
+    instructions.push(format!(
+        "Runtime: {runtime}; perfil operativo: {profile}; complejidad solicitada: {complexity} — {}.",
+        complexity.directive()
+    ));
     if let Some(task) = &task {
         instructions.push(format!("Tarea: {task}."));
     }
@@ -293,7 +388,16 @@ pub fn resolve_context(
         join_or_none(&on_demand)
     ));
     if !disabled.is_empty() {
-        instructions.push(format!("MCPs deshabilitados: {}.", join_or_none(&disabled)));
+        let application = if runtime == RuntimeKind::Opencode {
+            "excluidos efectivamente de la sesión OpenCode vía config de sesión (OPENCODE_CONFIG)"
+        } else {
+            "registrados en este manifiesto; el runtime no recibió exclusión efectiva (pendiente)"
+        };
+        instructions.push(format!(
+            "MCPs deshabilitados por política AXWorkspace: {} ({}).",
+            join_or_none(&disabled),
+            application
+        ));
     }
     if requires_explicit_approval {
         instructions.push(
@@ -309,6 +413,14 @@ pub fn resolve_context(
         "No almacenar credenciales ni modificar configuraciones globales de terceros.".to_owned(),
     );
 
+    // Prompt inicial entregable al runtime (--prompt / argumento posicional):
+    // una sola línea para transportarlo de forma segura por la línea de comandos.
+    let initial_prompt = instructions
+        .iter()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join(" ");
+
     Ok(ContextManifest {
         schema: "wsx.context/v1".to_owned(),
         generated_at_ms: now_ms(),
@@ -317,7 +429,9 @@ pub fn resolve_context(
         task,
         complexity,
         profile,
-        working_directory: workspace.path,
+        working_directory,
+        worktree_path,
+        initial_prompt,
         instructions,
         skills: SkillSelection {
             required,
@@ -375,6 +489,55 @@ pub fn persist_manifest(state_dir: &Path, manifest: &ContextManifest) -> Result<
         return Err(err).with_context(|| format!("no se pudo guardar {}", path.display()));
     }
     Ok(path)
+}
+
+/// Config JSON por sesión para OpenCode: deshabilita los MCPs con política `disabled`.
+/// Se pasa vía `OPENCODE_CONFIG` (merge sobre la config global; verificado con
+/// `opencode debug config`) sin modificar la config global ni el repo del usuario.
+/// Devuelve `None` si no hay nada que excluir. Schema plano `mcp.<name>.enabled`,
+/// que es el que usa la versión instalada (no `mcp.servers.*`).
+pub fn opencode_session_config(manifest: &ContextManifest) -> Option<serde_json::Value> {
+    if manifest.mcp_servers.disabled.is_empty() {
+        return None;
+    }
+    let mut servers = serde_json::Map::new();
+    for name in &manifest.mcp_servers.disabled {
+        servers.insert(
+            name.clone(),
+            serde_json::json!({ "enabled": false }),
+        );
+    }
+    Some(serde_json::json!({ "mcp": servers }))
+}
+
+/// Guarda la config de sesión de OpenCode en `state_dir/contexts/` y devuelve su ruta.
+pub fn persist_opencode_session_config(
+    state_dir: &Path,
+    manifest: &ContextManifest,
+) -> Result<Option<PathBuf>> {
+    let Some(config) = opencode_session_config(manifest) else {
+        return Ok(None);
+    };
+    let contexts_dir = state_dir.join("contexts");
+    std::fs::create_dir_all(&contexts_dir)
+        .with_context(|| format!("no se pudo crear {}", contexts_dir.display()))?;
+    let safe_name: String = manifest
+        .workspace
+        .name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = contexts_dir.join(format!("{safe_name}-opencode-session.json"));
+    let json = serde_json::to_string_pretty(&config)?;
+    std::fs::write(&path, json)
+        .with_context(|| format!("no se pudo escribir {}", path.display()))?;
+    Ok(Some(path))
 }
 
 #[cfg(test)]
@@ -527,6 +690,126 @@ mod tests {
         assert!(manifest.skills.optional.contains(&"lazy".to_owned()));
         assert!(!manifest.skills.optional.contains(&"blocked".to_owned()));
         assert_eq!(manifest.skills.disabled, vec!["blocked".to_owned()]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn minimal_cfg(root: &Path) -> Config {
+        Config {
+            root: root.to_path_buf(),
+            skills_dir: root.join("skills"),
+            state_dir: root.join("state"),
+            opencode_config: Some(root.join("missing-opencode.json")),
+            ..Config::default()
+        }
+    }
+
+    fn demo_repo(root: &Path) {
+        let repo = root.join("demo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
+    #[test]
+    fn opencode_session_config_disables_only_policy_disabled() {
+        let root = temp_root("sessioncfg");
+        demo_repo(&root);
+        let mut policies = BTreeMap::new();
+        policies.insert("context7".to_owned(), McpPolicy::Base);
+        policies.insert("playwright".to_owned(), McpPolicy::Disabled);
+        let mut cfg = minimal_cfg(&root);
+        cfg.mcp_policies = policies;
+        let manifest = resolve_context(
+            &cfg,
+            "demo",
+            RuntimeKind::Opencode,
+            None,
+            Complexity::Standard,
+            Profile::Development,
+        )
+        .unwrap();
+        let config = opencode_session_config(&manifest).unwrap();
+        assert_eq!(config["mcp"]["playwright"]["enabled"], false);
+        assert!(config["mcp"].get("context7").is_none());
+        let path = persist_opencode_session_config(&cfg.state_dir, &manifest)
+            .unwrap()
+            .unwrap();
+        assert!(path.is_file());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn effective_dir_must_be_real_worktree_and_inherits_skills() {
+        let root = temp_root("effdir");
+        demo_repo(&root);
+        let skills_dir = root.join("skills");
+        let skill = skills_dir.join("needed");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: needed\ndescription: x\n---\n",
+        )
+        .unwrap();
+        let cfg = Config {
+            assignments: vec![crate::config::Assignment {
+                skill: "needed".to_owned(),
+                workspace: Some("demo".to_owned()),
+                role: String::new(),
+                infrastructure: false,
+                note: String::new(),
+                mode: SkillMode::Required,
+            }],
+            ..minimal_cfg(&root)
+        };
+        // Directorio inexistente como worktree: rechazado.
+        let bogus = resolve_context_in(
+            &cfg,
+            "demo",
+            RuntimeKind::Opencode,
+            None,
+            Complexity::Fast,
+            Profile::Development,
+            Some(root.join("not-a-worktree").as_path()),
+        );
+        assert!(bogus.is_err());
+        // El checkout principal sí es directorio efectivo válido y hereda la skill.
+        let main = resolve_context_in(
+            &cfg,
+            "demo",
+            RuntimeKind::Opencode,
+            None,
+            Complexity::Fast,
+            Profile::Development,
+            Some(root.join("demo").as_path()),
+        )
+        .unwrap();
+        assert_eq!(main.working_directory, root.join("demo"));
+        assert_eq!(main.worktree_path, None);
+        assert_eq!(main.skills.required.len(), 1);
+        assert!(main.initial_prompt.contains("needed"));
+        assert!(main.initial_prompt.contains("priorizar velocidad"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn legacy_manifest_without_new_fields_deserializes() {
+        let root = temp_root("legacy");
+        demo_repo(&root);
+        let cfg = minimal_cfg(&root);
+        let manifest = resolve_context(
+            &cfg,
+            "demo",
+            RuntimeKind::Opencode,
+            None,
+            Complexity::Standard,
+            Profile::Development,
+        )
+        .unwrap();
+        let mut value = serde_json::to_value(&manifest).unwrap();
+        value.as_object_mut().unwrap().remove("worktree_path");
+        value.as_object_mut().unwrap().remove("initial_prompt");
+        let legacy: ContextManifest = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.worktree_path, None);
+        assert_eq!(legacy.initial_prompt, "");
         std::fs::remove_dir_all(&root).ok();
     }
 }

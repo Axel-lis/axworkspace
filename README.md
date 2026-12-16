@@ -26,21 +26,23 @@ wsx skills show <skill>
 wsx mcp list [--json]
 wsx runtimes list [--json]
 wsx sessions list [--json]
-wsx context <workspace> [--json] [--task ...] [--complexity fast|standard|deep] [--profile ...] [--runtime opencode|codex|hermes]
+wsx context <workspace> [--json] [--task ...] [--complexity fast|standard|deep] [--profile ...] [--runtime opencode|codex|hermes] [--worktree <ruta>]
 wsx go <workspace> [--print]
-wsx launch <workspace> --agent opencode [--task ...] [--complexity ...] [--profile ...]
+wsx launch <workspace> --agent opencode [--task ...] [--complexity ...] [--profile ...] [--worktree <ruta>]
 wsx gui
 ```
 
 La GUI de AXWorkspace incluye siete pantallas con tema oscuro propio e iconografía vectorial:
 
-- **Workspaces**: resumen, búsqueda (Ctrl+F), favoritos persistentes, recientes desde el historial real, detalle con Git/worktrees/skills/MCPs/infraestructura y acciones de terminal, carpeta, VS Code, GitHub, preview del manifiesto y lanzamiento de sesión.
+- **Workspaces**: resumen, búsqueda (Ctrl+F), favoritos persistentes, recientes desde el historial real, detalle con Git/worktrees reales enumerados vía `git worktree list --porcelain` (ruta, rama y estado; se puede elegir uno como directorio efectivo de la sesión — las skills se heredan del proyecto principal y nunca se crean, borran ni cambian ramas), skills/MCPs/infraestructura y acciones de terminal, carpeta, VS Code, GitHub. El lanzamiento vive en un footer fijo del panel derecho (runtime, complejidad, perfil y tarea siempre visibles; el contexto del proyecto scrollea de forma independiente) con preview del manifiesto.
 - **Skills**: biblioteca buscable con filtros por categoría, documentación `SKILL.md` renderizada y asociaciones por proyecto (`required`, `on-demand`, `disabled`) guardadas solo en la configuración de AXWorkspace.
-- **MCPs**: estado verificado contra OpenCode distinguiendo disponibilidad, conexión efectiva y habilitación de sesión; las políticas propias (`base`, `on-demand`, `disabled`) se editan en AXWorkspace sin tocar `opencode.json`.
-- **Runtimes**: OpenCode, Codex y Hermes con versión, ruta, capacidades efectivamente implementadas y runtime predeterminado configurable.
-- **Sesiones**: tabla real de lanzamientos (fecha, proyecto, runtime, complejidad, perfil y resultado con PID), consulta del manifiesto y preparación de una nueva sesión con la misma configuración (sin reanudar la conversación).
-- **Diagnóstico**: grupos visuales de entorno, herramientas, configuración, repositorios, skills, MCPs y runtimes, con la salida técnica completa de `doctor` disponible para ver y copiar.
-- **Configuración**: formularios para rutas personales, aliases, asociaciones de skills, políticas MCP, runtime predeterminado, densidad visual, confirmación de perfiles sensibles y favoritos, con selectores de directorio, validación, confirmación y guardado seguro (temporal + `config.toml.bak`). La edición manual del TOML queda como opción avanzada.
+- **MCPs**: grilla adaptable de tarjetas compactas con los detalles técnicos expandibles; estado verificado contra OpenCode distinguiendo disponibilidad, conexión efectiva y aplicación en sesión. La política `disabled` se aplica efectivamente a las sesiones OpenCode vía un archivo de configuración de sesión generado en el directorio de estado y pasado por `OPENCODE_CONFIG` (sin tocar `opencode.json` global ni el repo); en Codex/Hermes la política queda registrada en el manifiesto (pendiente, etiquetado como tal).
+- **Runtimes**: OpenCode, Codex y Hermes con versión, ruta, runtime predeterminado configurable y una matriz de verificación por capacidad que distingue capacidad detectada, contexto preparado, contexto reconocido por el runtime e integración verificada. Ninguna integración se etiqueta como completa si tiene capacidades pendientes.
+- **Sesiones**: tabla real de lanzamientos (fecha, proyecto —con worktree si difiere—, runtime, complejidad, perfil y resultado con PID), consulta del manifiesto y preparación de una nueva sesión con la misma configuración (sin reanudar la conversación). Toda la fila es seleccionable.
+- **Diagnóstico**: grupos visuales colapsables de entorno, herramientas, configuración, repositorios, skills, MCPs y runtimes (los grupos con fallas nacen abiertos), con la salida técnica completa de `doctor` disponible para ver y copiar.
+- **Configuración**: formularios agrupados por tema para rutas personales, aliases, asociaciones de skills, políticas MCP, runtime predeterminado, densidad visual, confirmación de perfiles sensibles y favoritos, con selectores de directorio, validación, confirmación y guardado seguro (temporal + `config.toml.bak`); el botón de guardado vive en un footer fijo. La edición manual del TOML queda como opción avanzada.
+
+Al lanzar una sesión, AXWorkspace entrega el contexto real al runtime: cwd = directorio efectivo (workspace o worktree elegido), prompt inicial construido desde el manifiesto (`opencode --prompt …` / argumento posicional de Codex; Hermes queda pendiente, solo manifiesto), variables `WSX_*` y, para OpenCode, la config de sesión por `OPENCODE_CONFIG` cuando hay MCPs deshabilitados. Las skills requeridas y bajo demanda viajan en ese prompt (el runtime las descubre globalmente; su uso depende del modelo) y la complejidad FAST/STANDARD/DEEP se entrega como directiva textual en el prompt — OpenCode no expone un parámetro nativo de esfuerzo por sesión —, igual que las restricciones operativas, que son instrucciones y no garantías técnicas de seguridad. Engram y Serena operan sobre el cwd de la sesión (Serena usa `--project-from-cwd`); su reconocimiento por parte del modelo no se verifica.
 
 Atajos: Ctrl+F busca, Ctrl+1..7 cambia de pantalla, Ctrl+R/F5 actualiza y ←/→/↑/↓ se mueven en las listas. El tamaño y la posición de la ventana se recuerdan en `state/ui.json`.
 

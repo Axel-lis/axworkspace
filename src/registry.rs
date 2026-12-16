@@ -165,6 +165,130 @@ fn count_worktrees(common_git_dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
+/// Un worktree real reportado por `git worktree list --porcelain` (solo lectura).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeInfo {
+    pub path: PathBuf,
+    /// Rama (`refs/heads/<name>` sin el prefijo); `None` si está detached o es bare.
+    pub branch: Option<String>,
+    /// SHA corto del HEAD, si Git lo reportó.
+    pub head: Option<String>,
+    pub bare: bool,
+    pub locked: bool,
+    pub prunable: bool,
+    /// `Some(true/false)` = dirty/clean verificado; `None` = no verificado o no aplica.
+    pub dirty: Option<bool>,
+    pub is_main: bool,
+}
+
+/// Parsea la salida `--porcelain` de `git worktree list`. No ejecuta nada.
+fn parse_worktree_list(output: &str) -> Vec<WorktreeInfo> {
+    let mut out: Vec<WorktreeInfo> = vec![];
+    let mut current: Option<WorktreeInfo> = None;
+    for line in output.lines() {
+        if line.is_empty() {
+            if let Some(wt) = current.take() {
+                let is_main = out.is_empty();
+                out.push(WorktreeInfo {
+                    is_main,
+                    ..wt
+                });
+            }
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(wt) = current.take() {
+                let is_main = out.is_empty();
+                out.push(WorktreeInfo {
+                    is_main,
+                    ..wt
+                });
+            }
+            current = Some(WorktreeInfo {
+                path: PathBuf::from(path.trim()),
+                branch: None,
+                head: None,
+                bare: false,
+                locked: false,
+                prunable: false,
+                dirty: None,
+                is_main: false,
+            });
+            continue;
+        }
+        let Some(wt) = current.as_mut() else {
+            continue;
+        };
+        if let Some(head) = line.strip_prefix("HEAD ") {
+            wt.head = Some(head.trim().chars().take(12).collect());
+        } else if let Some(branch) = line.strip_prefix("branch refs/heads/") {
+            wt.branch = Some(branch.trim().to_owned());
+        } else if line == "bare" {
+            wt.bare = true;
+        } else if line.starts_with("locked") {
+            wt.locked = true;
+        } else if line.starts_with("prunable") {
+            wt.prunable = true;
+        }
+    }
+    if let Some(wt) = current.take() {
+        let is_main = out.is_empty();
+        out.push(WorktreeInfo {
+            is_main,
+            ..wt
+        });
+    }
+    out
+}
+
+/// Enumera los worktrees reales vía Git (lectura). Si Git falla, devuelve solo el checkout dado.
+/// Con `with_status` verifica dirty por worktree no-bare (una llamada `git status` por worktree);
+/// sin él, `dirty` queda `None` (no verificado) en vez de afirmar clean.
+pub fn list_worktrees(dir: &Path, with_status: bool) -> Vec<WorktreeInfo> {
+    let output = hidden_command("git")
+        .args(["-C", &dir.to_string_lossy(), "worktree", "list", "--porcelain"])
+        .output();
+    let mut worktrees = match output {
+        Ok(out) if out.status.success() => {
+            parse_worktree_list(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => vec![],
+    };
+    if worktrees.is_empty() {
+        worktrees.push(WorktreeInfo {
+            path: dir.to_path_buf(),
+            branch: git_dir_for(dir)
+                .map(|git_dir| read_branch(&git_dir.join("HEAD")))
+                .filter(|b| !b.is_empty()),
+            head: None,
+            bare: false,
+            locked: false,
+            prunable: false,
+            dirty: None,
+            is_main: true,
+        });
+    }
+    if with_status {
+        for wt in &mut worktrees {
+            if !wt.bare {
+                let status = hidden_command("git")
+                    .args([
+                        "-C",
+                        &wt.path.to_string_lossy(),
+                        "status",
+                        "--porcelain",
+                    ])
+                    .output();
+                wt.dirty = match status {
+                    Ok(out) if out.status.success() => Some(!out.stdout.is_empty()),
+                    _ => None,
+                };
+            }
+        }
+    }
+    worktrees
+}
+
 /// Indexa skills: cada subdir con `SKILL.md`; excluye directorios de backup/ocultos.
 pub fn scan_skills(cfg: &Config) -> Result<Vec<Skill>> {
     let mut out = vec![];
@@ -567,6 +691,32 @@ mod tests {
         let found = git_dir_for(&worktree).unwrap();
         assert_eq!(read_branch(&found.join("HEAD")), "topic");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn parses_worktree_porcelain() {
+        let raw = "worktree /repos/demo\n\
+                   HEAD 0123456789abcdef0123\n\
+                   branch refs/heads/main\n\
+                   \n\
+                   worktree /repos/demo-topic\n\
+                   HEAD fedcba9876543210fedc\n\
+                   branch refs/heads/topic/x\n\
+                   locked reason\n\
+                   \n\
+                   worktree /repos/bare.git\n\
+                   HEAD 00000000000000000000\n\
+                   bare\n";
+        let parsed = parse_worktree_list(raw);
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed[0].is_main);
+        assert_eq!(parsed[0].branch.as_deref(), Some("main"));
+        assert_eq!(parsed[0].head.as_deref(), Some("0123456789ab"));
+        assert_eq!(parsed[1].branch.as_deref(), Some("topic/x"));
+        assert!(parsed[1].locked);
+        assert!(!parsed[1].is_main);
+        assert!(parsed[2].bare);
+        assert_eq!(parsed[2].branch, None);
     }
 
     #[test]

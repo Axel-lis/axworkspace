@@ -2,12 +2,11 @@
 use super::super::icons::{paint, Icon};
 use super::super::theme;
 use super::super::widgets::{self, ButtonKind};
-use super::mcp_policy_label;
 use crate::config::McpPolicy;
 use crate::gui::{Action, GuiApp};
 use crate::mcp::{McpInfo, McpStatus};
 use crate::session;
-use eframe::egui::{self, RichText, Sense, Stroke, Ui};
+use eframe::egui::{self, RichText, Sense, Ui};
 
 fn status_label(status: McpStatus) -> &'static str {
     match status {
@@ -27,14 +26,6 @@ fn status_color(status: McpStatus) -> egui::Color32 {
     }
 }
 
-fn availability_label(info: &McpInfo) -> (&'static str, egui::Color32) {
-    if info.configured {
-        ("Disponible en OpenCode", theme::SUCCESS)
-    } else {
-        ("Solo política local", theme::TEXT_MUTED)
-    }
-}
-
 fn connection_label(info: &McpInfo) -> (&'static str, egui::Color32) {
     match info.status {
         McpStatus::Connected => ("Conexión efectiva", theme::SUCCESS),
@@ -44,15 +35,140 @@ fn connection_label(info: &McpInfo) -> (&'static str, egui::Color32) {
     }
 }
 
+/// Aplicación de la política en una sesión nueva, según el mecanismo real por runtime.
+/// OpenCode: `disabled` se excluye vía OPENCODE_CONFIG (verificado). En otros runtimes
+/// todavía es solo manifiesto (pendiente), por eso no se afirma de forma pareja.
 fn session_label(info: &McpInfo) -> (&'static str, egui::Color32) {
     match info.policy {
-        McpPolicy::Base => ("Base en sesiones", theme::SUCCESS),
-        McpPolicy::OnDemand => ("Bajo demanda en sesiones", theme::TEXT_MUTED),
-        McpPolicy::Disabled => ("Excluido de sesiones", theme::ERROR),
+        McpPolicy::Base => ("Base · según config global", theme::SUCCESS),
+        McpPolicy::OnDemand => ("Bajo demanda · prompt", theme::TEXT_MUTED),
+        McpPolicy::Disabled => ("Excluido en sesiones OpenCode", theme::ERROR),
     }
 }
 
 impl GuiApp {
+    fn mcp_card(&self, ui: &mut Ui, info: &McpInfo, actions: &mut Vec<Action>) {
+        let is_error = info.status == McpStatus::Error;
+        widgets::show_card(ui, theme::SURFACE, is_error, |ui| {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::hover());
+                ui.painter().rect_filled(
+                    rect,
+                    egui::CornerRadius::same(8),
+                    theme::tint(status_color(info.status), 30),
+                );
+                paint(ui.painter(), rect.shrink(7.0), Icon::Plug, status_color(info.status));
+                ui.label(RichText::new(&info.name).strong().size(14.0).color(theme::TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    widgets::badge(ui, status_label(info.status), status_color(info.status));
+                });
+            });
+            ui.label(
+                RichText::new(super::mcp_description(&info.name))
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let (label, color) = connection_label(info);
+                widgets::badge(ui, label, color);
+                let (label, color) = session_label(info);
+                widgets::badge(ui, label, color);
+            });
+
+            if is_error {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Revisá que el servidor MCP esté disponible y que su configuración en OpenCode sea correcta. AXWorkspace no modifica opencode.json.")
+                        .small()
+                        .color(theme::WARN),
+                );
+            }
+
+            egui::CollapsingHeader::new(
+                RichText::new("Detalles técnicos").small().color(theme::TEXT_MUTED),
+            )
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::Grid::new(("ax_mcp_meta", info.name.clone()))
+                    .num_columns(2)
+                    .spacing([14.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Transporte").small().strong().color(theme::TEXT_MUTED));
+                        ui.label(RichText::new(&info.transport).color(theme::TEXT));
+                        ui.end_row();
+                        ui.label(RichText::new("Runtime asociado").small().strong().color(theme::TEXT_MUTED));
+                        ui.label(RichText::new(if info.configured { "OpenCode" } else { "—" }).color(theme::TEXT));
+                        ui.end_row();
+                        ui.label(RichText::new("Configurado en OpenCode").small().strong().color(theme::TEXT_MUTED));
+                        ui.label(
+                            RichText::new(if info.configured { "Sí" } else { "No" })
+                                .color(if info.configured { theme::SUCCESS } else { theme::TEXT_MUTED }),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("Habilitado en config").small().strong().color(theme::TEXT_MUTED));
+                        ui.label(
+                            RichText::new(match info.config_enabled {
+                                Some(true) => "Sí",
+                                Some(false) => "No",
+                                None => "—",
+                            })
+                            .color(theme::TEXT),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("Habilitado para sesión").small().strong().color(theme::TEXT_MUTED));
+                        ui.label(
+                            RichText::new(if info.effective_enabled { "Sí" } else { "No" })
+                                .color(if info.effective_enabled {
+                                    theme::SUCCESS
+                                } else {
+                                    theme::TEXT_MUTED
+                                }),
+                        );
+                        ui.end_row();
+                        if let Some(ms) = self.mcp_verified_at {
+                            ui.label(
+                                RichText::new("Última verificación")
+                                    .small()
+                                    .strong()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            ui.label(
+                                RichText::new(session::format_timestamp(ms))
+                                    .small()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            ui.end_row();
+                        }
+                        ui.label(RichText::new("Origen").small().strong().color(theme::TEXT_MUTED));
+                        ui.label(RichText::new(&info.source).small().color(theme::TEXT_MUTED));
+                        ui.end_row();
+                        ui.label(RichText::new("Detalle").small().strong().color(theme::TEXT_MUTED));
+                        ui.label(
+                            RichText::new(&info.detail)
+                                .color(if is_error { theme::ERROR } else { theme::TEXT_MUTED }),
+                        );
+                        ui.end_row();
+                    });
+            });
+
+            ui.add_space(6.0);
+            let mut policy = info.policy;
+            let options = [
+                (McpPolicy::Base, "Base"),
+                (McpPolicy::OnDemand, "Bajo demanda"),
+                (McpPolicy::Disabled, "Deshabilitada"),
+            ];
+            if widgets::segmented(ui, &options, &mut policy) && policy != info.policy {
+                actions.push(Action::SaveMcpPolicy {
+                    name: info.name.clone(),
+                    policy,
+                });
+            }
+        });
+    }
+
     pub(crate) fn render_mcps(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         widgets::page_header(
             ui,
@@ -124,145 +240,20 @@ impl GuiApp {
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
-                for info in filtered {
-                    let is_error = info.status == McpStatus::Error;
-                    widgets::show_card(ui, theme::SURFACE, is_error, |ui| {
-                        ui.horizontal(|ui| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(36.0, 36.0), Sense::hover());
-                            ui.painter().rect_filled(
-                                rect,
-                                egui::CornerRadius::same(10),
-                                theme::tint(status_color(info.status), 30),
-                            );
-                            paint(
-                                ui.painter(),
-                                rect.shrink(9.0),
-                                Icon::Plug,
-                                status_color(info.status),
-                            );
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(&info.name)
-                                        .strong()
-                                        .size(15.0)
-                                        .color(theme::TEXT),
-                                );
-                                ui.label(
-                                    RichText::new(super::mcp_description(&info.name))
-                                        .color(theme::TEXT_MUTED),
-                                );
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                widgets::badge(ui, status_label(info.status), status_color(info.status));
-                                widgets::badge(
-                                    ui,
-                                    mcp_policy_label(info.policy),
-                                    match info.policy {
-                                        McpPolicy::Base => theme::SUCCESS,
-                                        McpPolicy::OnDemand => theme::TEXT_MUTED,
-                                        McpPolicy::Disabled => theme::ERROR,
-                                    },
-                                );
-                            });
-                        });
-
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let (label, color) = availability_label(info);
-                            widgets::badge(ui, label, color);
-                            let (label, color) = connection_label(info);
-                            widgets::badge(ui, label, color);
-                            let (label, color) = session_label(info);
-                            widgets::badge(ui, label, color);
-                        });
-
-                        ui.add_space(6.0);
-                        egui::Grid::new(("ax_mcp_meta", info.name.clone()))
-                            .num_columns(2)
-                            .spacing([14.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("Transporte").small().strong().color(theme::TEXT_MUTED));
-                                ui.label(RichText::new(&info.transport).color(theme::TEXT));
-                                ui.end_row();
-                                ui.label(RichText::new("Runtime asociado").small().strong().color(theme::TEXT_MUTED));
-                                ui.label(RichText::new(if info.configured { "OpenCode" } else { "—" }).color(theme::TEXT));
-                                ui.end_row();
-                                ui.label(RichText::new("Configurado en OpenCode").small().strong().color(theme::TEXT_MUTED));
-                                ui.label(
-                                    RichText::new(if info.configured { "Sí" } else { "No" })
-                                        .color(if info.configured { theme::SUCCESS } else { theme::TEXT_MUTED }),
-                                );
-                                ui.end_row();
-                                ui.label(RichText::new("Habilitado para sesión").small().strong().color(theme::TEXT_MUTED));
-                                ui.label(
-                                    RichText::new(if info.effective_enabled { "Sí" } else { "No" })
-                                        .color(if info.effective_enabled {
-                                            theme::SUCCESS
-                                        } else {
-                                            theme::TEXT_MUTED
-                                        }),
-                                );
-                                ui.end_row();
-                                if let Some(ms) = self.mcp_verified_at {
-                                    ui.label(
-                                        RichText::new("Última verificación")
-                                            .small()
-                                            .strong()
-                                            .color(theme::TEXT_MUTED),
-                                    );
-                                    ui.label(
-                                        RichText::new(session::format_timestamp(ms))
-                                            .small()
-                                            .color(theme::TEXT_MUTED),
-                                    );
-                                    ui.end_row();
-                                }
-                                ui.label(RichText::new("Detalle").small().strong().color(theme::TEXT_MUTED));
-                                ui.label(
-                                    RichText::new(&info.detail)
-                                        .color(if is_error { theme::ERROR } else { theme::TEXT_MUTED }),
-                                );
-                                ui.end_row();
-                            });
-
-                        if is_error {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("Revisá que el servidor MCP esté disponible y que su configuración en OpenCode sea correcta. AXWorkspace no modifica opencode.json.")
-                                    .small()
-                                    .color(theme::WARN),
-                            );
+                // Grilla adaptable: 2 columnas compactas si hay ancho, 1 si no.
+                if ui.available_width() >= 720.0 && filtered.len() > 1 {
+                    ui.columns(2, |cols| {
+                        for (index, info) in filtered.iter().enumerate() {
+                            let col = index % 2;
+                            self.mcp_card(&mut cols[col], info, actions);
+                            cols[col].add_space(8.0);
                         }
-
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("Política para nuevas sesiones")
-                                .small()
-                                .strong()
-                                .color(theme::TEXT_MUTED),
-                        );
-                        let mut policy = info.policy;
-                        let options = [
-                            (McpPolicy::Base, "Base"),
-                            (McpPolicy::OnDemand, "Bajo demanda"),
-                            (McpPolicy::Disabled, "Deshabilitada"),
-                        ];
-                        if widgets::segmented(ui, &options, &mut policy) && policy != info.policy {
-                            actions.push(Action::SaveMcpPolicy {
-                                name: info.name.clone(),
-                                policy,
-                            });
-                        }
-                        ui.label(
-                            RichText::new(format!("Origen: {} · AXWorkspace solo guarda esta política en su config.toml.", info.source))
-                                .small()
-                                .color(theme::TEXT_FAINT),
-                        );
                     });
-                    ui.add_space(8.0);
-
-                    let _ = Stroke::NONE;
+                } else {
+                    for info in &filtered {
+                        self.mcp_card(ui, info, actions);
+                        ui.add_space(8.0);
+                    }
                 }
             });
     }

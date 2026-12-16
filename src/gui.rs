@@ -86,6 +86,8 @@ pub(crate) struct LaunchRequest {
     complexity: Complexity,
     profile: Profile,
     task: Option<String>,
+    /// Directorio efectivo (worktree); `None` = checkout principal.
+    worktree: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -306,6 +308,8 @@ pub(crate) struct GuiApp {
     launch_complexity: Complexity,
     launch_profile: Profile,
     launch_task: String,
+    launch_worktree: Option<PathBuf>,
+    worktree_lists: std::collections::BTreeMap<String, Vec<crate::registry::WorktreeInfo>>,
     preview: Option<ContextPreview>,
     status: String,
     status_error: bool,
@@ -387,6 +391,8 @@ impl GuiApp {
             launch_complexity: Complexity::Standard,
             launch_profile: Profile::Development,
             launch_task: String::new(),
+            launch_worktree: None,
+            worktree_lists: std::collections::BTreeMap::new(),
             preview: None,
             status: "Cargando workspaces, skills, MCPs, runtimes y diagnóstico…".into(),
             status_error: false,
@@ -527,6 +533,10 @@ impl GuiApp {
                         .any(|workspace| &workspace.name == name)
                 }) {
                     self.selected_workspace = self.workspaces.first().map(|w| w.name.clone());
+                    // La selección cambió por recarga: un worktree elegido antes ya no aplica.
+                    self.launch_worktree = None;
+                    self.worktree_lists.clear();
+                    self.preview = None;
                 }
                 if self
                     .selected_skill
@@ -653,6 +663,8 @@ impl GuiApp {
                 self.config_path = config::config_path();
                 self.settings_draft = SettingsDraft::from_config(&self.cfg);
                 self.launch_runtime = self.cfg.effective_runtime();
+                self.launch_worktree = None;
+                self.worktree_lists.clear();
                 self.preview = None;
                 self.spawn_core();
                 self.spawn_mcps();
@@ -673,6 +685,7 @@ impl GuiApp {
             request.task.clone(),
             request.complexity,
             request.profile,
+            request.worktree.as_deref(),
         ) {
             Ok(outcome) => {
                 self.set_status(
@@ -707,6 +720,7 @@ impl GuiApp {
                     if self.selected_workspace.as_deref() != Some(name.as_str()) {
                         self.selected_workspace = Some(name);
                         self.launch_task.clear();
+                        self.launch_worktree = None;
                         self.preview = None;
                     }
                 }
@@ -724,6 +738,7 @@ impl GuiApp {
                     }
                 }
                 Action::RefreshAll => {
+                    self.worktree_lists.clear();
                     self.spawn_core();
                     self.spawn_mcps();
                     self.spawn_runtimes();
@@ -753,13 +768,14 @@ impl GuiApp {
                     }
                 }
                 Action::Preview(request) => {
-                    match context::resolve_context(
+                    match context::resolve_context_in(
                         &self.cfg,
                         &request.workspace,
                         request.runtime,
                         request.task.clone(),
                         request.complexity,
                         request.profile,
+                        request.worktree.as_deref(),
                     ) {
                         Ok(manifest) => match serde_json::to_string_pretty(&manifest) {
                             Ok(json) => {

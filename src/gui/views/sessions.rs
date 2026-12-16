@@ -48,6 +48,7 @@ impl GuiApp {
         self.launch_complexity = complexity;
         self.launch_profile = profile;
         self.launch_task = record.task.clone().unwrap_or_default();
+        self.launch_worktree = record.working_directory.clone();
         self.preview = None;
         self.view = View::Workspaces;
         self.search.clear();
@@ -243,8 +244,8 @@ impl GuiApp {
                 ui.add_space(4.0);
 
                 for (index, record) in filtered.iter().enumerate() {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(width, 58.0), Sense::hover());
+                    let (rect, row_response) =
+                        ui.allocate_exact_size(egui::vec2(width, 58.0), Sense::click());
                     let content_width = rect.width() - 20.0;
                     let col_x = |column: usize| rect.min.x + 10.0 + content_width * columns[column];
                     let col_w = |column: usize| {
@@ -282,11 +283,19 @@ impl GuiApp {
                     } else {
                         rect.center().y
                     };
+                    let project_label = match &record.working_directory {
+                        Some(wd) if wd != &record.workspace_path => format!(
+                            "{} · {}",
+                            record.workspace,
+                            wd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "worktree".to_owned())
+                        ),
+                        _ => record.workspace.clone(),
+                    };
                     widgets::paint_left_text(
                         painter,
                         col_x(1),
                         project_y,
-                        &record.workspace,
+                        &project_label,
                         FontId::proportional(13.0),
                         theme::TEXT,
                         col_w(1),
@@ -381,6 +390,7 @@ impl GuiApp {
                     ];
                     let actions_width = 32.0 * 3.0 + 6.0 * 2.0;
                     let mut next_x = rect.max.x - 10.0 - actions_width;
+                    let mut action_clicked = false;
                     for (action_index, (icon, enabled, tooltip)) in
                         action_icons.iter().enumerate()
                     {
@@ -420,6 +430,9 @@ impl GuiApp {
                             },
                         );
                         let clicked = response.clicked();
+                        if clicked {
+                            action_clicked = true;
+                        }
                         if response.hovered() {
                             let _ = response.on_hover_text(*tooltip);
                         }
@@ -439,6 +452,16 @@ impl GuiApp {
                             }
                         }
                         next_x += 38.0;
+                    }
+                    // Toda la fila es superficie seleccionable: click (fuera de los iconos)
+                    // prepara una sesión nueva con esta configuración.
+                    if row_response.clicked() && !action_clicked {
+                        actions.push(Action::ReuseSession((*record).clone()));
+                    }
+                    if row_response.hovered() && !action_clicked {
+                        let _ = row_response.on_hover_text(
+                            "Preparar nueva sesión con esta configuración (no reanuda la conversación)",
+                        );
                     }
                     ui.add_space(4.0);
                 }

@@ -67,6 +67,9 @@ enum Cmd {
         profile: Profile,
         #[arg(long, value_enum, default_value = "opencode")]
         runtime: RuntimeKind,
+        /// Directorio efectivo: worktree real del workspace (sin crear ni modificar worktrees)
+        #[arg(long)]
+        worktree: Option<PathBuf>,
     },
     /// Lanza el runtime en una consola nueva, con manifiesto de contexto persistido
     Launch {
@@ -79,6 +82,9 @@ enum Cmd {
         complexity: Complexity,
         #[arg(long, value_enum, default_value = "development")]
         profile: Profile,
+        /// Directorio efectivo: worktree real del workspace (sin crear ni modificar worktrees)
+        #[arg(long)]
+        worktree: Option<PathBuf>,
     },
     /// Historial liviano de lanzamientos
     Sessions {
@@ -241,9 +247,17 @@ fn main() -> Result<()> {
             complexity,
             profile,
             runtime,
+            worktree,
         } => {
-            let manifest =
-                context::resolve_context(&cfg, &workspace, runtime, task, complexity, profile)?;
+            let manifest = context::resolve_context_in(
+                &cfg,
+                &workspace,
+                runtime,
+                task,
+                complexity,
+                profile,
+                worktree.as_deref(),
+            )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&manifest)?);
             } else {
@@ -256,12 +270,20 @@ fn main() -> Result<()> {
             task,
             complexity,
             profile,
+            worktree,
         } => {
             let runtime_kind = runtime::resolve_runtime_name(&agent)?;
             let ws = registry::find_workspace(&cfg, &workspace)
                 .ok_or_else(|| anyhow::anyhow!("workspace no encontrado: {workspace}"))?;
-            let outcome =
-                launch_workspace(&cfg, &ws.name, runtime_kind, task, complexity, profile)?;
+            let outcome = launch_workspace(
+                &cfg,
+                &ws.name,
+                runtime_kind,
+                task,
+                complexity,
+                profile,
+                worktree.as_deref(),
+            )?;
             println!(
                 "lanzado {runtime_kind} en {} (pid {})",
                 ws.path.display(),
@@ -314,11 +336,19 @@ pub(crate) fn launch_workspace(
     task: Option<String>,
     complexity: Complexity,
     profile: Profile,
+    effective_dir: Option<&std::path::Path>,
 ) -> Result<LaunchOutcome> {
     let ws = registry::find_workspace(cfg, workspace)
         .ok_or_else(|| anyhow::anyhow!("workspace no encontrado: {workspace}"))?;
-    let manifest =
-        context::resolve_context(cfg, &ws.name, runtime_kind, task, complexity, profile)?;
+    let manifest = context::resolve_context_in(
+        cfg,
+        &ws.name,
+        runtime_kind,
+        task,
+        complexity,
+        profile,
+        effective_dir,
+    )?;
     let manifest_path = context::persist_manifest(&cfg.state_dir, &manifest)?;
     let executable = runtime::executable_for(runtime_kind)
         .ok_or_else(|| anyhow::anyhow!("runtime no disponible en PATH: {runtime_kind}"))?;
@@ -326,16 +356,54 @@ pub(crate) fn launch_workspace(
     let manifest_value = manifest_path.to_string_lossy().into_owned();
     let profile_value = profile.to_string();
     let complexity_value = complexity.to_string();
+    let effective_value = manifest.working_directory.to_string_lossy().into_owned();
     let mut envs: Vec<(&str, &str)> = vec![
         ("WSX_CONTEXT_MANIFEST", manifest_value.as_str()),
         ("WSX_WORKSPACE", ws.name.as_str()),
         ("WSX_PROFILE", profile_value.as_str()),
         ("WSX_COMPLEXITY", complexity_value.as_str()),
+        ("WSX_EFFECTIVE_DIR", effective_value.as_str()),
     ];
     if let Some(task) = manifest.task.as_deref() {
         envs.push(("WSX_TASK", task));
     }
-    let pid = runtime::spawn_in_new_console(&executable, &[], &ws.path, &envs)?;
+
+    // Mecanismo real por runtime (verificado contra --help de cada CLI instalada):
+    // - OpenCode: `--prompt <inicial>` + config de sesión vía OPENCODE_CONFIG.
+    // - Codex: prompt como argumento posicional del CLI interactivo.
+    // - Hermes: sin entrega de prompt (semántica de -z no verificada); solo manifiesto.
+    let mut owned_args: Vec<String> = vec![];
+    let mut session_config_value: Option<String> = None;
+    match runtime_kind {
+        RuntimeKind::Opencode => {
+            if !manifest.initial_prompt.is_empty() {
+                owned_args.push("--prompt".to_owned());
+                owned_args.push(manifest.initial_prompt.clone());
+            }
+            if let Some(path) =
+                context::persist_opencode_session_config(&cfg.state_dir, &manifest)?
+            {
+                session_config_value = Some(path.to_string_lossy().into_owned());
+            }
+        }
+        RuntimeKind::Codex => {
+            if !manifest.initial_prompt.is_empty() {
+                owned_args.push(manifest.initial_prompt.clone());
+            }
+        }
+        RuntimeKind::Hermes => {}
+    }
+    if let Some(value) = session_config_value.as_deref() {
+        envs.push(("OPENCODE_CONFIG", value));
+    }
+    let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+
+    let pid = runtime::spawn_in_new_console(
+        &executable,
+        &args,
+        &manifest.working_directory,
+        &envs,
+    )?;
     let record = session::SessionRecord {
         timestamp_ms: session::now_ms(),
         workspace: ws.name.clone(),
@@ -346,6 +414,7 @@ pub(crate) fn launch_workspace(
         task: manifest.task.clone(),
         context_manifest: Some(manifest_path.clone()),
         pid: Some(pid),
+        working_directory: manifest.worktree_path.clone(),
     };
     let sessions_path = session::append_session(&cfg.state_dir, &record)?;
     Ok(LaunchOutcome {

@@ -6,7 +6,7 @@ use super::{github_url, workspace_assignments};
 use crate::config::{McpPolicy, SkillMode};
 use crate::context::{assignment_matches, Complexity, Profile};
 use crate::gui::{runtime_label, Action, GuiApp};
-use crate::registry::Workspace;
+use crate::registry::{list_worktrees, WorktreeInfo, Workspace};
 use crate::runtime::RuntimeKind;
 use crate::session::SessionRecord;
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke, Ui};
@@ -211,41 +211,55 @@ impl GuiApp {
             .filter(|info| info.status == crate::mcp::McpStatus::Connected)
             .count();
         let available_runtimes = self.runtimes.iter().filter(|info| info.available).count();
-        ui.columns(4, |cols| {
-            self.summary_card(
-                &mut cols[0],
+        let mcp_detail = if self.mcps.is_empty() {
+            "sin verificar".to_owned()
+        } else {
+            format!("{connected_mcps} conectados")
+        };
+        // Adaptativo: a anchos chicos las 4 tarjetas se solapaban; 2x2 o en pila.
+        let summary_cards: [(Icon, String, &'static str, String); 4] = [
+            (
                 Icon::Grid,
                 self.workspaces.len().to_string(),
                 "Workspaces",
                 "repos Git detectados".to_owned(),
-            );
-            self.summary_card(
-                &mut cols[1],
+            ),
+            (
                 Icon::Sparkles,
                 self.skills.len().to_string(),
                 "Skills",
                 "con SKILL.md válido".to_owned(),
-            );
-            let mcp_detail = if self.mcps.is_empty() {
-                "sin verificar".to_owned()
-            } else {
-                format!("{connected_mcps} conectados")
-            };
-            self.summary_card(
-                &mut cols[2],
-                Icon::Plug,
-                self.mcps.len().to_string(),
-                "MCPs",
-                mcp_detail,
-            );
-            self.summary_card(
-                &mut cols[3],
+            ),
+            (Icon::Plug, self.mcps.len().to_string(), "MCPs", mcp_detail),
+            (
                 Icon::Cpu,
                 available_runtimes.to_string(),
                 "Runtimes",
                 "detectados en PATH".to_owned(),
-            );
-        });
+            ),
+        ];
+        let width_now = ui.available_width();
+        if width_now >= 900.0 {
+            ui.columns(4, |cols| {
+                for (index, (icon, value, label, detail)) in summary_cards.iter().enumerate() {
+                    self.summary_card(&mut cols[index], *icon, value.clone(), label, detail.clone());
+                }
+            });
+        } else if width_now >= 520.0 {
+            for row in summary_cards.chunks(2) {
+                ui.columns(2, |cols| {
+                    for (index, (icon, value, label, detail)) in row.iter().enumerate() {
+                        self.summary_card(&mut cols[index], *icon, value.clone(), label, detail.clone());
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        } else {
+            for (icon, value, label, detail) in &summary_cards {
+                self.summary_card(ui, *icon, value.clone(), label, detail.clone());
+                ui.add_space(6.0);
+            }
+        }
         ui.add_space(12.0);
 
         if let Some(error) = &self.core_error {
@@ -352,6 +366,25 @@ impl GuiApp {
             });
     }
 
+    /// Worktrees reales (caché por workspace; primera carga hace git de solo lectura).
+    fn worktrees_for(&mut self, ws: &Workspace) -> Vec<WorktreeInfo> {
+        if !self.worktree_lists.contains_key(&ws.name) {
+            let list = list_worktrees(&ws.path, true);
+            self.worktree_lists.insert(ws.name.clone(), list);
+        }
+        self.worktree_lists
+            .get(&ws.name)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn effective_dir(&self, ws: &Workspace) -> std::path::PathBuf {
+        self.launch_worktree
+            .clone()
+            .filter(|path| path != &ws.path)
+            .unwrap_or_else(|| ws.path.clone())
+    }
+
     fn skill_chip(&self, ui: &mut Ui, label: String, available: bool, color: Color32) {
         let shown = if available {
             label
@@ -372,6 +405,7 @@ impl GuiApp {
             self.launch_complexity,
             self.launch_profile,
             self.launch_task.clone(),
+            self.launch_worktree.clone(),
         );
         let favorite = self.is_favorite(ws);
         let assignments: Vec<crate::config::Assignment> = workspace_assignments(&self.cfg, ws)
@@ -380,6 +414,136 @@ impl GuiApp {
             .collect();
         let github = ws.remote.as_deref().and_then(github_url);
         let owned_ws = ws.clone();
+
+        // Footer fijo de lanzamiento: siempre visible, fuera del scroll del contexto.
+        egui::Panel::bottom("wsx_launch_footer").show(ui, |ui| {
+            ui.separator();
+            ui.add_space(6.0);
+            let effective = self.effective_dir(&owned_ws);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Iniciar sesión").strong().color(theme::TEXT));
+                ui.label(
+                    RichText::new(format!("· {}", effective.display()))
+                        .small()
+                        .color(theme::TEXT_FAINT),
+                );
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Runtime").small().color(theme::TEXT_MUTED));
+                    egui::ComboBox::from_id_salt("wsx_launch_runtime")
+                        .selected_text(runtime_label(self.launch_runtime))
+                        .show_ui(ui, |ui| {
+                            for kind in
+                                [RuntimeKind::Opencode, RuntimeKind::Codex, RuntimeKind::Hermes]
+                            {
+                                let available = self
+                                    .runtimes
+                                    .iter()
+                                    .find(|info| info.runtime == kind)
+                                    .map(|info| info.available)
+                                    .unwrap_or(false);
+                                let suffix = if available { "" } else { " (no detectado)" };
+                                ui.selectable_value(
+                                    &mut self.launch_runtime,
+                                    kind,
+                                    format!("{}{suffix}", runtime_label(kind)),
+                                );
+                            }
+                        });
+                });
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Complejidad").small().color(theme::TEXT_MUTED));
+                    egui::ComboBox::from_id_salt("wsx_launch_complexity")
+                        .selected_text(self.launch_complexity.to_string())
+                        .show_ui(ui, |ui| {
+                            for complexity in
+                                [Complexity::Fast, Complexity::Standard, Complexity::Deep]
+                            {
+                                ui.selectable_value(
+                                    &mut self.launch_complexity,
+                                    complexity,
+                                    complexity.to_string(),
+                                );
+                            }
+                        });
+                });
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Perfil").small().color(theme::TEXT_MUTED));
+                    egui::ComboBox::from_id_salt("wsx_launch_profile")
+                        .selected_text(self.launch_profile.to_string())
+                        .show_ui(ui, |ui| {
+                            for profile in [
+                                Profile::Development,
+                                Profile::Review,
+                                Profile::Debug,
+                                Profile::Deploy,
+                                Profile::Infrastructure,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.launch_profile,
+                                    profile,
+                                    profile.to_string(),
+                                );
+                            }
+                        });
+                });
+            });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.launch_task)
+                    .hint_text("Tarea (opcional)…")
+                    .desired_width(f32::INFINITY),
+            );
+            if matches!(self.launch_profile, Profile::Deploy | Profile::Infrastructure) {
+                ui.label(
+                    RichText::new("Perfil sensible: el manifiesto no autoriza operaciones remotas ni cambios productivos.")
+                        .small()
+                        .color(theme::WARN),
+                );
+            }
+            ui.add_space(6.0);
+            let trimmed = self.launch_task.trim();
+            let request = crate::gui::LaunchRequest {
+                workspace: owned_ws.name.clone(),
+                runtime: self.launch_runtime,
+                complexity: self.launch_complexity,
+                profile: self.launch_profile,
+                task: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                worktree: self.launch_worktree.clone(),
+            };
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::action_button(
+                        ui,
+                        Some(Icon::Play),
+                        "Iniciar sesión",
+                        ButtonKind::Primary,
+                        true,
+                        170.0,
+                        "Lanza el runtime en una consola nueva con el manifiesto WSX",
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::Launch(request.clone()));
+                    }
+                    if widgets::action_button(
+                        ui,
+                        Some(Icon::Eye),
+                        "Previsualizar contexto",
+                        ButtonKind::Secondary,
+                        true,
+                        0.0,
+                        "Resuelve el manifiesto sin lanzar el agente",
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::Preview(request.clone()));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        });
 
         egui::ScrollArea::vertical()
             .auto_shrink(false)
@@ -496,11 +660,6 @@ impl GuiApp {
                         } else {
                             widgets::badge(ui, "clean", theme::SUCCESS);
                         }
-                        widgets::badge(
-                            ui,
-                            &format!("{} worktree(s)", owned_ws.worktrees),
-                            theme::TEXT_MUTED,
-                        );
                     });
                     if let Some(remote) = &owned_ws.remote {
                         ui.add_space(4.0);
@@ -518,6 +677,104 @@ impl GuiApp {
                             }
                         });
                     }
+                });
+
+                ui.add_space(12.0);
+                // Worktrees reales vía Git (solo lectura): seleccionar = directorio efectivo.
+                let worktrees = self.worktrees_for(&owned_ws);
+                let effective = self.effective_dir(&owned_ws);
+                ui.horizontal(|ui| {
+                    widgets::section_header(ui, Icon::Branch, "Worktrees", "Directorio efectivo de la sesión");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if widgets::action_button(
+                            ui,
+                            Some(Icon::Refresh),
+                            "Actualizar",
+                            ButtonKind::Ghost,
+                            true,
+                            0.0,
+                            "Vuelve a enumerar worktrees y estados con Git (solo lectura)",
+                        )
+                        .clicked()
+                        {
+                            self.worktree_lists.remove(&owned_ws.name);
+                        }
+                    });
+                });
+                widgets::show_card(ui, theme::SURFACE, false, |ui| {
+                    if worktrees.is_empty() {
+                        ui.label(RichText::new("Sin worktrees detectados.").color(theme::TEXT_MUTED));
+                    }
+                    let norm_path = |p: &std::path::Path| {
+                        p.to_string_lossy()
+                            .replace('/', "\\")
+                            .trim_end_matches('\\')
+                            .to_ascii_lowercase()
+                    };
+                    for wt in &worktrees {
+                        let is_effective = norm_path(&wt.path) == norm_path(&effective);
+                        let branch_label = match &wt.branch {
+                            Some(branch) => branch.clone(),
+                            None if wt.bare => "bare".to_owned(),
+                            None => match &wt.head {
+                                Some(head) => format!("detached {head}"),
+                                None => "detached".to_owned(),
+                            },
+                        };
+                        let can_pick = !wt.bare && !wt.prunable;
+                        ui.horizontal(|ui| {
+                            let marker = if is_effective { "●" } else { "○" };
+                            let picked = ui.add_enabled(
+                                can_pick,
+                                egui::Button::new(format!("{marker} {branch_label}"))
+                                    .selected(is_effective),
+                            );
+                            if picked.clicked() {
+                                self.launch_worktree = if wt.is_main {
+                                    None
+                                } else {
+                                    Some(wt.path.clone())
+                                };
+                            }
+                            if wt.is_main {
+                                widgets::badge(ui, "principal", theme::ACCENT_LIGHT);
+                            }
+                            if wt.bare {
+                                widgets::badge(ui, "bare", theme::TEXT_MUTED);
+                            }
+                            if wt.locked {
+                                widgets::badge(ui, "locked", theme::WARN);
+                            }
+                            if wt.prunable {
+                                widgets::badge(ui, "prunable · ruta ausente", theme::ERROR);
+                            }
+                            match wt.dirty {
+                                Some(true) => {
+                                    widgets::badge(ui, "modificado", theme::WARN);
+                                }
+                                Some(false) => {
+                                    widgets::badge(ui, "limpio", theme::SUCCESS);
+                                }
+                                None => {
+                                    if !wt.bare {
+                                        widgets::badge(ui, "sin verificar", theme::TEXT_MUTED);
+                                    }
+                                }
+                            }
+                        });
+                        ui.label(
+                            RichText::new(wt.path.display().to_string())
+                                .monospace()
+                                .small()
+                                .color(theme::TEXT_FAINT),
+                        );
+                        ui.add_space(4.0);
+                    }
+                    ui.label(
+                        RichText::new("Git solo lectura: AXWorkspace nunca crea, borra ni cambia ramas. Las skills del proyecto principal se heredan en cualquier worktree.")
+                            .small()
+                            .color(theme::TEXT_FAINT),
+                    );
                 });
 
                 ui.add_space(12.0);
@@ -571,7 +828,7 @@ impl GuiApp {
                 });
 
                 ui.add_space(12.0);
-                widgets::section_header(ui, Icon::Plug, "MCPs disponibles para la sesión", "Políticas efectivas de AXWorkspace");
+                widgets::section_header(ui, Icon::Plug, "MCPs según política AXWorkspace", "Disabled se aplica en la sesión OpenCode; en Codex/Hermes queda en el manifiesto (pendiente)");
                 widgets::show_card(ui, theme::SURFACE, false, |ui| {
                     if self.mcps.is_empty() {
                         if self.cfg.mcp_policies.is_empty() {
@@ -645,120 +902,12 @@ impl GuiApp {
                     });
                 }
 
-                ui.add_space(12.0);
-                widgets::section_header(ui, Icon::Play, "Iniciar sesión", "Configurá runtime, complejidad, perfil y tarea");
-                widgets::show_card(ui, theme::SURFACE, false, |ui| {
-                    egui::ComboBox::from_label("Runtime")
-                        .selected_text(runtime_label(self.launch_runtime))
-                        .show_ui(ui, |ui| {
-                            for kind in [RuntimeKind::Opencode, RuntimeKind::Codex, RuntimeKind::Hermes] {
-                                let available = self
-                                    .runtimes
-                                    .iter()
-                                    .find(|info| info.runtime == kind)
-                                    .map(|info| info.available)
-                                    .unwrap_or(false);
-                                let suffix = if available { "" } else { " (no detectado)" };
-                                ui.selectable_value(
-                                    &mut self.launch_runtime,
-                                    kind,
-                                    format!("{}{suffix}", runtime_label(kind)),
-                                );
-                            }
-                        });
-                    egui::ComboBox::from_label("Complejidad")
-                        .selected_text(self.launch_complexity.to_string())
-                        .show_ui(ui, |ui| {
-                            for complexity in [Complexity::Fast, Complexity::Standard, Complexity::Deep] {
-                                ui.selectable_value(
-                                    &mut self.launch_complexity,
-                                    complexity,
-                                    complexity.to_string(),
-                                );
-                            }
-                        });
-                    egui::ComboBox::from_label("Perfil")
-                        .selected_text(self.launch_profile.to_string())
-                        .show_ui(ui, |ui| {
-                            for profile in [
-                                Profile::Development,
-                                Profile::Review,
-                                Profile::Debug,
-                                Profile::Deploy,
-                                Profile::Infrastructure,
-                            ] {
-                                ui.selectable_value(
-                                    &mut self.launch_profile,
-                                    profile,
-                                    profile.to_string(),
-                                );
-                            }
-                        });
-                    ui.label(RichText::new("Tarea (opcional)").color(theme::TEXT_MUTED));
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.launch_task)
-                            .desired_rows(3)
-                            .hint_text("Describí el objetivo de la sesión…")
-                            .desired_width(f32::INFINITY),
-                    );
-                    if matches!(self.launch_profile, Profile::Deploy | Profile::Infrastructure) {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Perfil sensible: el manifiesto no autoriza operaciones remotas ni cambios productivos.")
-                                .color(theme::WARN),
-                        );
-                    }
-                    ui.add_space(8.0);
-                    let task = {
-                        let trimmed = self.launch_task.trim();
-                        if trimmed.is_empty() {
-                            None
-                        } else {
-                            Some(trimmed.to_owned())
-                        }
-                    };
-                    let request = crate::gui::LaunchRequest {
-                        workspace: owned_ws.name.clone(),
-                        runtime: self.launch_runtime,
-                        complexity: self.launch_complexity,
-                        profile: self.launch_profile,
-                        task,
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        if widgets::action_button(
-                            ui,
-                            Some(Icon::Eye),
-                            "Previsualizar contexto",
-                            ButtonKind::Secondary,
-                            true,
-                            0.0,
-                            "Resuelve el manifiesto sin lanzar el agente",
-                        )
-                        .clicked()
-                        {
-                            actions.push(Action::Preview(request.clone()));
-                        }
-                        if widgets::action_button(
-                            ui,
-                            Some(Icon::Play),
-                            "Iniciar sesión",
-                            ButtonKind::Primary,
-                            true,
-                            190.0,
-                            "Lanza el runtime en una consola nueva con el manifiesto WSX",
-                        )
-                        .clicked()
-                        {
-                            actions.push(Action::Launch(request.clone()));
-                        }
-                    });
-
-                    if let Some(preview) = &self.preview {
-                        if preview.manifest.workspace.name.eq_ignore_ascii_case(&owned_ws.name) {
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("Contexto resuelto").strong().color(theme::TEXT));
+                // Vista previa: el formulario de lanzamiento vive en el footer fijo.
+                if let Some(preview) = &self.preview {
+                    if preview.manifest.workspace.name.eq_ignore_ascii_case(&owned_ws.name) {
+                        ui.add_space(12.0);
+                        widgets::section_header(ui, Icon::Eye, "Contexto resuelto", "Vista previa del manifiesto; no se lanzó nada");
+                        widgets::show_card(ui, theme::SURFACE, false, |ui| {
                             let manifest = &preview.manifest;
                             ui.label(
                                 RichText::new(format!(
@@ -816,9 +965,9 @@ impl GuiApp {
                                             );
                                         });
                                 });
-                        }
+                        });
                     }
-                });
+                }
             });
 
         let form_after = (
@@ -826,6 +975,7 @@ impl GuiApp {
             self.launch_complexity,
             self.launch_profile,
             self.launch_task.clone(),
+            self.launch_worktree.clone(),
         );
         if form_before != form_after {
             self.preview = None;

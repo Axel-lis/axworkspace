@@ -210,12 +210,36 @@ impl GuiApp {
             .auto_shrink(false)
             .show(ui, |ui| {
                 for (group, checks) in &sections {
+                    let ok_count = checks.iter().filter(|check| check.ok).count();
+                    let all_ok = ok_count == checks.len();
                     widgets::show_card(ui, theme::SURFACE, false, |ui| {
-                        widgets::section_header(ui, group_icon(*group), group.title(), "");
-                        for check in checks {
-                            check_row(ui, check);
-                            ui.add_space(2.0);
-                        }
+                        ui.horizontal(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::hover());
+                            paint(ui.painter(), rect.shrink(2.0), group_icon(*group), theme::TEXT_MUTED);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} — {ok_count}/{} ok",
+                                    group.title(),
+                                    checks.len()
+                                ))
+                                .strong()
+                                .color(if all_ok { theme::TEXT } else { theme::WARN }),
+                            );
+                        });
+                        egui::CollapsingHeader::new(
+                            RichText::new(format!("{} verificaciones", checks.len()))
+                                .small()
+                                .color(theme::TEXT_FAINT),
+                        )
+                        .id_salt(("ax_doctor_group", group.title()))
+                        .default_open(checks.iter().any(|check| !check.ok))
+                        .show(ui, |ui| {
+                            for check in checks {
+                                check_row(ui, check);
+                                ui.add_space(2.0);
+                            }
+                        });
                     });
                     ui.add_space(8.0);
                 }
