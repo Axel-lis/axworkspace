@@ -8,10 +8,11 @@ Construir y ejecutar:
 
 ```powershell
 cargo build --release
-.\target\release\wsx.exe
+.\target\release\wsx.exe             # GUI nativa, sin consola
+.\target\release\wsx-cli.exe status  # CLI síncrona
 ```
 
-Sin argumentos abre la GUI nativa. También se puede instalar el ejecutable en `%USERPROFILE%\.local\bin\wsx.exe`.
+`wsx.exe` es el binario GUI (subsistema Windows, sin consola). `wsx-cli.exe` es el binario de consola para scripts y terminal. Para instalarlo en `%USERPROFILE%\.local\bin`, copiar `wsx.exe` como `wsx.exe` y `wsx-cli.exe` como `wsx.com`: así `wsx` (sin extensión) resuelve la CLI por `PATHEXT` y el acceso directo usa `wsx.exe` sin abrir consola.
 
 Comandos principales:
 

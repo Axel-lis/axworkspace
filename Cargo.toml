@@ -8,6 +8,11 @@ description = "Agentic Workspace Manager — deterministic orchestration over ex
 name = "wsx"
 path = "src/main.rs"
 
+[[bin]]
+name = "wsx-cli"
+path = "src/bin/wsx-cli.rs"
+test = false
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
