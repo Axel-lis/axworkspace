@@ -1,6 +1,7 @@
 //! WSX — Agentic Workspace Manager: CLI determinística sobre herramientas existentes.
 mod config;
 mod context;
+mod gui;
 mod mcp;
 mod registry;
 mod runtime;
@@ -10,6 +11,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use context::{Complexity, ContextManifest, Profile};
 use runtime::RuntimeKind;
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
@@ -19,7 +21,7 @@ use runtime::RuntimeKind;
 )]
 struct Cli {
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -83,7 +85,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SessionsCmd,
     },
-    /// Interfaz gráfica nativa (Fase B)
+    /// Interfaz gráfica nativa
     Gui,
 }
 
@@ -120,9 +122,10 @@ enum SessionsCmd {
 }
 
 fn main() -> Result<()> {
+    let no_args = std::env::args_os().len() <= 1;
     let cli = Cli::parse();
     let cfg = config::load()?;
-    match cli.cmd {
+    match cli.cmd.unwrap_or(Cmd::Gui) {
         Cmd::List => {
             for ws in registry::scan_workspaces(&cfg)? {
                 println!(
@@ -258,42 +261,15 @@ fn main() -> Result<()> {
             let runtime_kind = runtime::resolve_runtime_name(&agent)?;
             let ws = registry::find_workspace(&cfg, &workspace)
                 .ok_or_else(|| anyhow::anyhow!("workspace no encontrado: {workspace}"))?;
-            let manifest =
-                context::resolve_context(&cfg, &ws.name, runtime_kind, task, complexity, profile)?;
-            let manifest_path = context::persist_manifest(&cfg.state_dir, &manifest)?;
-            let executable = runtime::executable_for(runtime_kind)
-                .ok_or_else(|| anyhow::anyhow!("runtime no disponible en PATH: {runtime_kind}"))?;
-
-            let manifest_value = manifest_path.to_string_lossy().into_owned();
-            let profile_value = profile.to_string();
-            let complexity_value = complexity.to_string();
-            let mut envs: Vec<(&str, &str)> = vec![
-                ("WSX_CONTEXT_MANIFEST", manifest_value.as_str()),
-                ("WSX_WORKSPACE", ws.name.as_str()),
-                ("WSX_PROFILE", profile_value.as_str()),
-                ("WSX_COMPLEXITY", complexity_value.as_str()),
-            ];
-            if let Some(task) = manifest.task.as_deref() {
-                envs.push(("WSX_TASK", task));
-            }
-            let pid = runtime::spawn_in_new_console(&executable, &[], &ws.path, &envs)?;
-            let record = session::SessionRecord {
-                timestamp_ms: session::now_ms(),
-                workspace: ws.name.clone(),
-                workspace_path: ws.path.clone(),
-                runtime: runtime_kind.to_string(),
-                profile: profile.to_string(),
-                complexity: complexity.to_string(),
-                task: manifest.task.clone(),
-                context_manifest: Some(manifest_path.clone()),
-            };
-            let sessions_path = session::append_session(&cfg.state_dir, &record)?;
+            let outcome =
+                launch_workspace(&cfg, &ws.name, runtime_kind, task, complexity, profile)?;
             println!(
-                "lanzado {runtime_kind} en {} (pid {pid})",
-                ws.path.display()
+                "lanzado {runtime_kind} en {} (pid {})",
+                ws.path.display(),
+                outcome.pid
             );
-            println!("contexto: {}", manifest_path.display());
-            println!("sesiones: {}", sessions_path.display());
+            println!("contexto: {}", outcome.manifest_path.display());
+            println!("sesiones: {}", outcome.sessions_path.display());
         }
         Cmd::Sessions { cmd } => match cmd {
             SessionsCmd::List { limit, json } => {
@@ -320,10 +296,85 @@ fn main() -> Result<()> {
             }
         },
         Cmd::Gui => {
-            println!("GUI pendiente: se implementa en Fase B (rama phase-b-gui)");
+            #[cfg(windows)]
+            if no_args {
+                hide_console_window();
+            }
+            #[cfg(not(windows))]
+            let _ = no_args;
+            gui::run(cfg)?;
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn hide_console_window() {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetConsoleWindow() -> *mut c_void;
+        fn ShowWindow(hwnd: *mut c_void, cmd_show: i32) -> i32;
+    }
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, 0);
+        }
+    }
+}
+
+pub(crate) struct LaunchOutcome {
+    pub pid: u32,
+    pub manifest_path: PathBuf,
+    pub sessions_path: PathBuf,
+}
+
+pub(crate) fn launch_workspace(
+    cfg: &config::Config,
+    workspace: &str,
+    runtime_kind: RuntimeKind,
+    task: Option<String>,
+    complexity: Complexity,
+    profile: Profile,
+) -> Result<LaunchOutcome> {
+    let ws = registry::find_workspace(cfg, workspace)
+        .ok_or_else(|| anyhow::anyhow!("workspace no encontrado: {workspace}"))?;
+    let manifest =
+        context::resolve_context(cfg, &ws.name, runtime_kind, task, complexity, profile)?;
+    let manifest_path = context::persist_manifest(&cfg.state_dir, &manifest)?;
+    let executable = runtime::executable_for(runtime_kind)
+        .ok_or_else(|| anyhow::anyhow!("runtime no disponible en PATH: {runtime_kind}"))?;
+
+    let manifest_value = manifest_path.to_string_lossy().into_owned();
+    let profile_value = profile.to_string();
+    let complexity_value = complexity.to_string();
+    let mut envs: Vec<(&str, &str)> = vec![
+        ("WSX_CONTEXT_MANIFEST", manifest_value.as_str()),
+        ("WSX_WORKSPACE", ws.name.as_str()),
+        ("WSX_PROFILE", profile_value.as_str()),
+        ("WSX_COMPLEXITY", complexity_value.as_str()),
+    ];
+    if let Some(task) = manifest.task.as_deref() {
+        envs.push(("WSX_TASK", task));
+    }
+    let pid = runtime::spawn_in_new_console(&executable, &[], &ws.path, &envs)?;
+    let record = session::SessionRecord {
+        timestamp_ms: session::now_ms(),
+        workspace: ws.name.clone(),
+        workspace_path: ws.path.clone(),
+        runtime: runtime_kind.to_string(),
+        profile: profile.to_string(),
+        complexity: complexity.to_string(),
+        task: manifest.task.clone(),
+        context_manifest: Some(manifest_path.clone()),
+    };
+    let sessions_path = session::append_session(&cfg.state_dir, &record)?;
+    Ok(LaunchOutcome {
+        pid,
+        manifest_path,
+        sessions_path,
+    })
 }
 
 fn print_context_summary(manifest: &ContextManifest) {

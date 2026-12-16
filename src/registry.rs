@@ -215,7 +215,8 @@ fn read_frontmatter_field(file: &Path, field: &str) -> Option<String> {
     let text = std::fs::read_to_string(file).ok()?;
     let mut in_fm = false;
     let prefix = format!("{field}:");
-    for line in text.lines().take(80) {
+    let mut lines = text.lines().take(80).peekable();
+    while let Some(line) = lines.next() {
         let trimmed = line.trim();
         if trimmed == "---" {
             if in_fm {
@@ -224,13 +225,38 @@ fn read_frontmatter_field(file: &Path, field: &str) -> Option<String> {
             in_fm = true;
             continue;
         }
-        if in_fm {
-            if let Some(value) = line.strip_prefix(&prefix) {
-                let value = value.trim().trim_matches('"').trim();
-                if !value.is_empty() {
-                    return Some(value.to_owned());
+        if !in_fm {
+            continue;
+        }
+        let Some(value) = line.strip_prefix(&prefix) else {
+            continue;
+        };
+        let value = value.trim();
+        let block = value
+            .strip_prefix('>')
+            .or_else(|| value.strip_prefix('|'))
+            .filter(|rest| rest.chars().all(|c| matches!(c, '+' | '-' | '0'..='9')));
+        if block.is_some() {
+            let mut parts = vec![];
+            while let Some(next) = lines.peek() {
+                if next.trim().is_empty() {
+                    lines.next();
+                    continue;
                 }
+                if !(next.starts_with(' ') || next.starts_with('\t')) {
+                    break;
+                }
+                parts.push(next.trim());
+                lines.next();
             }
+            if !parts.is_empty() {
+                return Some(parts.join(" "));
+            }
+            continue;
+        }
+        let value = value.trim_matches('"').trim();
+        if !value.is_empty() {
+            return Some(value.to_owned());
         }
     }
     None
@@ -399,6 +425,32 @@ mod tests {
             read_frontmatter_field(&f, "description").unwrap(),
             "Hace algo"
         );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn frontmatter_block_description() {
+        let d = temp_dir("skill-block");
+        let f = d.join("SKILL.md");
+        std::fs::write(
+            &f,
+            "---\nname: bloque\ndescription: >-\n  Primera línea\n  segunda línea\n---\n# doc\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_frontmatter_field(&f, "description").unwrap(),
+            "Primera línea segunda línea"
+        );
+        std::fs::write(
+            &f,
+            "---\nname: literal\ndescription: |\n  Primera\n  segunda\nother: valor\n---\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_frontmatter_field(&f, "description").unwrap(),
+            "Primera segunda"
+        );
+        assert_eq!(read_frontmatter_field(&f, "other").unwrap(), "valor");
         std::fs::remove_dir_all(&d).ok();
     }
 
