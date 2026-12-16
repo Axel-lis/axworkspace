@@ -2,8 +2,29 @@
 use crate::registry::find_executable;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Procesos internos (git, discovery, versiones, PowerShell auxiliar) sin consola visible.
+pub(crate) fn hidden_command(program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Normaliza separadores para herramientas de shell de Windows (explorer/cmd).
+#[cfg(windows)]
+pub(crate) fn windows_shell_path(path: &Path) -> std::ffi::OsString {
+    path.to_string_lossy().replace('/', "\\").into()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -77,11 +98,11 @@ fn command_for(executable: &Path, args: &[&str]) -> Command {
                     || e.eq_ignore_ascii_case("com")
             });
     if is_windows_script {
-        let mut cmd = Command::new("cmd.exe");
+        let mut cmd = hidden_command("cmd.exe");
         cmd.arg("/C").arg(executable).args(args);
         cmd
     } else {
-        let mut cmd = Command::new(executable);
+        let mut cmd = hidden_command(executable);
         cmd.args(args);
         cmd
     }
@@ -186,7 +207,7 @@ fn spawn_via_powershell(
     statements.push("Write-Output $wsxChild.Id".to_owned());
     let script = statements.join("; ");
 
-    let output = Command::new(&ps)
+    let output = hidden_command(&ps)
         .args(["-NoProfile", "-Command", &script])
         .output()
         .with_context(|| format!("no se pudo invocar {}", ps.display()))?;
@@ -289,5 +310,27 @@ mod tests {
             RuntimeKind::Opencode
         );
         assert!(resolve_runtime_name("otro").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_path_normalizes_separators() {
+        assert_eq!(
+            windows_shell_path(Path::new("C:/Users/demo/project")),
+            std::ffi::OsString::from(r"C:\Users\demo\project")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hidden_command_preserves_output_and_exit_code() {
+        let output = run_output(
+            Path::new("cmd.exe"),
+            &["/C", "echo out & echo err 1>&2 & exit /b 7"],
+        )
+        .unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("out"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("err"));
     }
 }

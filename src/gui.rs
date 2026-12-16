@@ -211,7 +211,6 @@ impl GuiApp {
         app.spawn_core();
         app.spawn_mcps();
         app.spawn_runtimes();
-        app.spawn_doctor();
         app
     }
 
@@ -231,8 +230,11 @@ impl GuiApp {
     fn spawn_core(&mut self) {
         let cfg = self.cfg.clone();
         let (tx, rx) = mpsc::channel();
+        let (doctor_tx, doctor_rx) = mpsc::channel();
         self.core_rx = Some(rx);
+        self.doctor_rx = Some(doctor_rx);
         self.core_error = None;
+        self.doctor_error = None;
         thread::spawn(move || {
             let result = (|| -> std::result::Result<CoreData, String> {
                 let workspaces = registry::scan_workspaces(&cfg).map_err(|e| format!("{e:#}"))?;
@@ -245,7 +247,22 @@ impl GuiApp {
                     sessions,
                 })
             })();
-            let _ = tx.send(result);
+            match result {
+                Ok(data) => {
+                    let workspace_count = data.workspaces.len();
+                    let skill_count = data.skills.len();
+                    let _ = tx.send(Ok(data));
+                    let _ = doctor_tx.send(
+                        registry::doctor_with_counts(&cfg, workspace_count, skill_count)
+                            .map_err(|e| format!("{e:#}")),
+                    );
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(error.clone()));
+                    let _ = doctor_tx
+                        .send(Err(format!("no se pudo recolectar diagnóstico: {error}")));
+                }
+            }
         });
     }
 
@@ -279,11 +296,16 @@ impl GuiApp {
 
     fn spawn_doctor(&mut self) {
         let cfg = self.cfg.clone();
+        let workspace_count = self.workspaces.len();
+        let skill_count = self.skills.len();
         let (tx, rx) = mpsc::channel();
         self.doctor_rx = Some(rx);
         self.doctor_error = None;
         thread::spawn(move || {
-            let _ = tx.send(registry::doctor(&cfg).map_err(|e| format!("{e:#}")));
+            let _ = tx.send(
+                registry::doctor_with_counts(&cfg, workspace_count, skill_count)
+                    .map_err(|e| format!("{e:#}")),
+            );
         });
     }
 
@@ -410,7 +432,6 @@ impl GuiApp {
                     self.spawn_core();
                     self.spawn_mcps();
                     self.spawn_runtimes();
-                    self.spawn_doctor();
                     self.set_status("Actualizando datos...", false);
                 }
                 Action::RefreshMcp => {
@@ -437,7 +458,6 @@ impl GuiApp {
                         self.spawn_core();
                         self.spawn_mcps();
                         self.spawn_runtimes();
-                        self.spawn_doctor();
                         self.set_status("Configuración recargada.", false);
                     }
                     Err(error) => {
@@ -1322,8 +1342,8 @@ fn yes_no(value: bool) -> &'static str {
 fn open_folder(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer.exe")
-            .arg(path)
+        runtime::hidden_command("explorer.exe")
+            .arg(runtime::windows_shell_path(path))
             .spawn()
             .map(|_| ())
     }
@@ -1336,9 +1356,9 @@ fn open_folder(path: &Path) -> std::io::Result<()> {
 fn open_file(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        std::process::Command::new("cmd")
+        runtime::hidden_command("cmd")
             .args(["/C", "start", ""])
-            .arg(path)
+            .arg(runtime::windows_shell_path(path))
             .spawn()
             .map(|_| ())
     }

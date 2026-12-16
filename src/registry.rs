@@ -1,9 +1,9 @@
 //! Workspace Registry + Skill Registry + Doctor (solo lectura).
 use crate::config::{self, Config};
+use crate::runtime::hidden_command;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Workspace {
@@ -128,7 +128,7 @@ fn read_remote_config(config_file: &Path) -> Option<String> {
 
 fn is_dirty(dir: &Path) -> bool {
     // Falla cerrado: si git no responde, no afirmamos "clean".
-    let Ok(out) = Command::new("git")
+    let Ok(out) = hidden_command("git")
         .args(["-C", &dir.to_string_lossy(), "status", "--porcelain"])
         .output()
     else {
@@ -304,6 +304,13 @@ pub fn find_executable(name: &str) -> Option<PathBuf> {
 
 /// Diagnóstico verificable: existencia/versiones, sin leer credenciales.
 pub fn doctor(cfg: &Config) -> Result<String> {
+    let workspaces = scan_workspaces(cfg).map(|items| items.len()).unwrap_or_default();
+    let skills = scan_skills(cfg).map(|items| items.len()).unwrap_or_default();
+    doctor_with_counts(cfg, workspaces, skills)
+}
+
+/// Igual que [`doctor`], reutilizando los contadores de un discovery ya hecho.
+pub(crate) fn doctor_with_counts(cfg: &Config, workspaces: usize, skills: usize) -> Result<String> {
     let mut report = String::new();
     let mut push = |key: &str, ok: bool, detail: &str| {
         report.push_str(&format!(
@@ -350,13 +357,7 @@ pub fn doctor(cfg: &Config) -> Result<String> {
         push(key, path.is_file(), &path.to_string_lossy());
     }
 
-    let workspaces = scan_workspaces(cfg).unwrap_or_default();
-    let skills = scan_skills(cfg).unwrap_or_default();
-    report.push_str(&format!(
-        "workspaces: {}\nskills: {}\n",
-        workspaces.len(),
-        skills.len()
-    ));
+    report.push_str(&format!("workspaces: {workspaces}\nskills: {skills}\n"));
     Ok(report)
 }
 
