@@ -1,0 +1,15 @@
+[package]
+name = "wsx"
+version = "0.1.0"
+edition = "2021"
+description = "Agentic Workspace Manager — deterministic orchestration over existing tools"
+
+[[bin]]
+name = "wsx"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = { version = "0.8", features = ["parse", "display"] }
+anyhow = "1"
