@@ -345,6 +345,7 @@ pub(crate) fn launch_workspace(
         complexity: complexity.to_string(),
         task: manifest.task.clone(),
         context_manifest: Some(manifest_path.clone()),
+        pid: Some(pid),
     };
     let sessions_path = session::append_session(&cfg.state_dir, &record)?;
     Ok(LaunchOutcome {
@@ -398,6 +399,9 @@ fn print_context_summary(manifest: &ContextManifest) {
             .join(", ")
     );
     println!("skills optional: {}", manifest.skills.optional.join(", "));
+    if !manifest.skills.disabled.is_empty() {
+        println!("skills disabled: {}", manifest.skills.disabled.join(", "));
+    }
     println!(
         "skills pending review: {}",
         manifest.skills.pending_review.join(", ")

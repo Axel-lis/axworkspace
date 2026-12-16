@@ -1,5 +1,5 @@
 //! Context Resolver: manifiesto determinístico (sin invocar al modelo ni tocar configs globales).
-use crate::config::{self, Config, McpPolicy};
+use crate::config::{self, Config, McpPolicy, SkillMode};
 use crate::mcp::configured_names;
 use crate::registry::{scan_skills, scan_workspaces, Skill, Workspace};
 use crate::runtime::RuntimeKind;
@@ -61,6 +61,7 @@ pub struct SelectedSkill {
 pub struct SkillSelection {
     pub required: Vec<SelectedSkill>,
     pub optional: Vec<String>,
+    pub disabled: Vec<String>,
     pub pending_review: Vec<String>,
     pub detected_total: usize,
 }
@@ -122,7 +123,7 @@ fn find_skill<'a>(skills: &'a [Skill], requested: &str) -> Option<&'a Skill> {
     })
 }
 
-fn assignment_matches(workspace: &Workspace, target: Option<&str>) -> bool {
+pub(crate) fn assignment_matches(workspace: &Workspace, target: Option<&str>) -> bool {
     let Some(target) = target else {
         return false;
     };
@@ -173,26 +174,42 @@ pub fn resolve_context(
     let skills = scan_skills(cfg)?;
     let mut required = vec![];
     let mut required_dirs = BTreeSet::new();
+    let mut disabled_skills = vec![];
+    let mut disabled_dirs = BTreeSet::new();
     let mut infrastructure = vec![];
 
     for assignment in &cfg.assignments {
         let matched = find_skill(&skills, &assignment.skill);
         let applies = assignment_matches(&workspace, assignment.workspace.as_deref());
         if applies {
-            let resolved = matched
-                .map(|skill| skill.name.clone())
-                .unwrap_or_else(|| assignment.skill.clone());
-            if let Some(skill) = matched {
-                required_dirs.insert(skill.dir_name.clone());
+            match assignment.mode {
+                SkillMode::Required => {
+                    let resolved = matched
+                        .map(|skill| skill.name.clone())
+                        .unwrap_or_else(|| assignment.skill.clone());
+                    if let Some(skill) = matched {
+                        required_dirs.insert(skill.dir_name.clone());
+                    }
+                    required.push(SelectedSkill {
+                        skill: assignment.skill.clone(),
+                        resolved,
+                        role: assignment.role.clone(),
+                        available: matched.is_some(),
+                    });
+                }
+                SkillMode::OnDemand => {}
+                SkillMode::Disabled => {
+                    if let Some(skill) = matched {
+                        disabled_dirs.insert(skill.dir_name.clone());
+                        disabled_skills.push(skill.name.clone());
+                    } else {
+                        disabled_skills.push(assignment.skill.clone());
+                    }
+                }
             }
-            required.push(SelectedSkill {
-                skill: assignment.skill.clone(),
-                resolved,
-                role: assignment.role.clone(),
-                available: matched.is_some(),
-            });
         }
         if assignment.infrastructure
+            && assignment.mode != SkillMode::Disabled
             && (applies || assignment.workspace.is_none())
             && !infrastructure
                 .iter()
@@ -210,7 +227,9 @@ pub fn resolve_context(
 
     let optional: Vec<String> = skills
         .iter()
-        .filter(|skill| !required_dirs.contains(&skill.dir_name))
+        .filter(|skill| {
+            !required_dirs.contains(&skill.dir_name) && !disabled_dirs.contains(&skill.dir_name)
+        })
         .map(|skill| skill.name.clone())
         .collect();
     let pending_review = cfg
@@ -303,6 +322,7 @@ pub fn resolve_context(
         skills: SkillSelection {
             required,
             optional,
+            disabled: disabled_skills,
             pending_review,
             detected_total: skills.len(),
         },
@@ -405,8 +425,12 @@ mod tests {
                 role: "testing".to_owned(),
                 infrastructure: false,
                 note: String::new(),
+                mode: crate::config::SkillMode::Required,
             }],
             pending_skill_review: vec![],
+            favorites: vec![],
+            default_runtime: None,
+            preferences: crate::config::UiPreferences::default(),
         };
         let manifest = resolve_context(
             &cfg,
@@ -430,6 +454,79 @@ mod tests {
             .any(|i| i.contains("autorización explícita")));
         let persisted = persist_manifest(&state_dir, &manifest).unwrap();
         assert!(persisted.is_file());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn skill_modes_filter_required_optional_and_disabled() {
+        let root = temp_root("modes");
+        let repo = root.join("demo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let skills_dir = root.join("skills");
+        for dir in ["needed", "lazy", "blocked"] {
+            let skill = skills_dir.join(dir);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: {dir}\ndescription: x\n---\n"),
+            )
+            .unwrap();
+        }
+        let cfg = Config {
+            root: root.clone(),
+            skills_dir,
+            state_dir: root.join("state"),
+            opencode_config: Some(root.join("missing-opencode.json")),
+            assignments: vec![
+            crate::config::Assignment {
+                skill: "needed".to_owned(),
+                workspace: Some("demo".to_owned()),
+                role: String::new(),
+                infrastructure: false,
+                note: String::new(),
+                mode: SkillMode::Required,
+            },
+            crate::config::Assignment {
+                skill: "lazy".to_owned(),
+                workspace: Some("demo".to_owned()),
+                role: String::new(),
+                infrastructure: false,
+                note: String::new(),
+                mode: SkillMode::OnDemand,
+            },
+            crate::config::Assignment {
+                skill: "blocked".to_owned(),
+                workspace: Some("demo".to_owned()),
+                role: String::new(),
+                infrastructure: false,
+                note: String::new(),
+                mode: SkillMode::Disabled,
+            },
+            ],
+            ..Config::default()
+        };
+        let manifest = resolve_context(
+            &cfg,
+            "demo",
+            RuntimeKind::Opencode,
+            None,
+            Complexity::Standard,
+            Profile::Development,
+        )
+        .unwrap();
+        assert_eq!(
+            manifest
+                .skills
+                .required
+                .iter()
+                .map(|skill| skill.skill.as_str())
+                .collect::<Vec<_>>(),
+            vec!["needed"]
+        );
+        assert!(manifest.skills.optional.contains(&"lazy".to_owned()));
+        assert!(!manifest.skills.optional.contains(&"blocked".to_owned()));
+        assert_eq!(manifest.skills.disabled, vec!["blocked".to_owned()]);
         std::fs::remove_dir_all(&root).ok();
     }
 }

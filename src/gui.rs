@@ -1,24 +1,29 @@
-//! GUI nativa (egui + eframe): vistas de solo lectura y acciones reales sobre el núcleo CLI.
-use crate::config::{self, Config};
-use crate::context::{self, Complexity, Profile};
+//! GUI nativa (egui + eframe): AXWorkspace sobre el núcleo determinístico de WSX.
+//! La CLI sigue llamándose `wsx`; la aplicación gráfica se presenta como AXWorkspace.
+mod icons;
+mod theme;
+mod views;
+mod widgets;
+
+use crate::config::{self, Assignment, Config, McpPolicy, SkillMode, UiDensity, UiPreferences};
+use crate::context::{self, Complexity, ContextManifest, Profile};
 use crate::mcp::{self, McpInfo, McpStatus};
-use crate::registry::{self, Skill, Workspace};
+use crate::registry::{self, DoctorReport, Skill, Workspace};
 use crate::runtime::{self, RuntimeInfo, RuntimeKind};
 use crate::session::{self, SessionRecord};
-use anyhow::Result;
-use eframe::egui::{self, Color32, RichText};
+use anyhow::{Context, Result};
+use eframe::egui::{self, Color32, CornerRadius, Key, Margin, RichText, Stroke};
+use icons::Icon;
+use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::Duration;
-
-const OK_COLOR: Color32 = Color32::from_rgb(84, 196, 126);
-const ERR_COLOR: Color32 = Color32::from_rgb(232, 98, 98);
-const WARN_COLOR: Color32 = Color32::from_rgb(230, 178, 76);
-const MUTED_COLOR: Color32 = Color32::from_rgb(158, 166, 176);
+use views::SkillFilter;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum View {
+pub(crate) enum View {
     Workspaces,
     Skills,
     Mcps,
@@ -51,16 +56,20 @@ impl View {
         }
     }
 
-    fn subtitle(self) -> &'static str {
+    fn icon(self) -> Icon {
         match self {
-            Self::Workspaces => "Repositorios Git detectados bajo el root configurado, con acción de terminal y lanzamiento.",
-            Self::Skills => "Skills reales con frontmatter válido en el directorio configurado.",
-            Self::Mcps => "Estado verificado contra el runtime; un servidor desconectado se muestra como error.",
-            Self::Runtimes => "Agentes locales detectados y su prioridad de lanzamiento.",
-            Self::Sessions => "Historial liviano de lanzamientos con manifiesto de contexto.",
-            Self::Diagnostics => "Salida verificable de doctor, sin secretos.",
-            Self::Settings => "Configuración activa y políticas. Los cambios se editan en config.toml.",
+            Self::Workspaces => Icon::Grid,
+            Self::Skills => Icon::Sparkles,
+            Self::Mcps => Icon::Plug,
+            Self::Runtimes => Icon::Cpu,
+            Self::Sessions => Icon::Clock,
+            Self::Diagnostics => Icon::Activity,
+            Self::Settings => Icon::Sliders,
         }
+    }
+
+    fn search_hint(self) -> String {
+        format!("Buscar en {}…", self.label().to_lowercase())
     }
 }
 
@@ -71,7 +80,7 @@ struct CoreData {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct LaunchRequest {
+pub(crate) struct LaunchRequest {
     workspace: String,
     runtime: RuntimeKind,
     complexity: Complexity,
@@ -79,15 +88,117 @@ struct LaunchRequest {
     task: Option<String>,
 }
 
+#[derive(Clone)]
+pub(crate) struct SkillAssignmentRequest {
+    skill_dir: String,
+    skill_name: String,
+    workspace: Option<String>,
+    mode: SkillMode,
+    role: String,
+    infrastructure: bool,
+}
+
 struct ContextPreview {
-    workspace: String,
-    runtime: String,
-    complexity: String,
-    profile: String,
+    manifest: ContextManifest,
     json: String,
 }
 
-enum Action {
+pub(crate) struct SkillDocCache {
+    path: PathBuf,
+    text: String,
+    error: Option<String>,
+}
+
+pub(crate) struct SessionPreview {
+    path: PathBuf,
+    json: String,
+}
+
+#[derive(Clone)]
+pub(crate) enum PendingConfirmation {
+    Launch(LaunchRequest),
+    SaveSettings,
+    ReloadConfig,
+    RemoveAssignment(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PickerField {
+    Root,
+    SkillsDir,
+    StateDir,
+}
+
+pub(crate) struct DirectoryPicker {
+    field: PickerField,
+    current: PathBuf,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SettingsDraft {
+    root: String,
+    skills_dir: String,
+    state_dir: String,
+    aliases: Vec<(String, String)>,
+    favorites: Vec<String>,
+    mcp_policies: BTreeMap<String, McpPolicy>,
+    assignments: Vec<Assignment>,
+    default_runtime: RuntimeKind,
+    density: UiDensity,
+    confirm_sensitive_launch: bool,
+    new_alias_workspace: String,
+    new_alias_value: String,
+    new_assignment_skill: String,
+    new_assignment_workspace: String,
+    new_assignment_role: String,
+    new_assignment_mode: SkillMode,
+    new_assignment_infrastructure: bool,
+    new_mcp_name: String,
+    new_mcp_policy: McpPolicy,
+    new_favorite: String,
+}
+
+impl SettingsDraft {
+    fn from_config(cfg: &Config) -> Self {
+        Self {
+            root: cfg.root.to_string_lossy().into_owned(),
+            skills_dir: cfg.skills_dir.to_string_lossy().into_owned(),
+            state_dir: cfg.state_dir.to_string_lossy().into_owned(),
+            aliases: cfg
+                .aliases
+                .iter()
+                .map(|(workspace, alias)| (workspace.clone(), alias.clone()))
+                .collect(),
+            favorites: cfg.favorites.clone(),
+            mcp_policies: cfg.mcp_policies.clone(),
+            assignments: cfg.assignments.clone(),
+            default_runtime: cfg.effective_runtime(),
+            density: cfg.preferences.density,
+            confirm_sensitive_launch: cfg.preferences.confirm_sensitive_launch,
+            new_alias_workspace: String::new(),
+            new_alias_value: String::new(),
+            new_assignment_skill: String::new(),
+            new_assignment_workspace: String::new(),
+            new_assignment_role: String::new(),
+            new_assignment_mode: SkillMode::Required,
+            new_assignment_infrastructure: false,
+            new_mcp_name: String::new(),
+            new_mcp_policy: McpPolicy::OnDemand,
+            new_favorite: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ConfigRefresh {
+    None,
+    Mcps,
+    All,
+}
+
+#[derive(Clone)]
+pub(crate) enum Action {
     SetView(View),
     SelectWorkspace(String),
     SelectSkill(String),
@@ -102,6 +213,18 @@ enum Action {
     OpenShell(String),
     OpenFolder(PathBuf),
     OpenFile(PathBuf),
+    OpenVsCode(PathBuf),
+    OpenUrl(String),
+    ToggleFavorite(String),
+    SaveMcpPolicy { name: String, policy: McpPolicy },
+    SetDefaultRuntime(RuntimeKind),
+    AssignSkill(SkillAssignmentRequest),
+    RemoveAssignment(usize),
+    OpenManifest(PathBuf),
+    ReuseSession(SessionRecord),
+    CopyText(String),
+    ConfirmPending,
+    CancelPending,
 }
 
 enum PollState<T> {
@@ -127,7 +250,42 @@ fn poll_slot<T>(slot: &mut Option<Receiver<std::result::Result<T, String>>>) -> 
     }
 }
 
-struct GuiApp {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct WindowGeometry {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+fn window_geometry_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("ui.json")
+}
+
+fn load_window_geometry(state_dir: &Path) -> Option<WindowGeometry> {
+    let text = std::fs::read_to_string(window_geometry_path(state_dir)).ok()?;
+    let geometry: WindowGeometry = serde_json::from_str(&text).ok()?;
+    if geometry.width >= 900.0 && geometry.height >= 560.0 && geometry.x.is_finite() && geometry.y.is_finite() {
+        Some(geometry)
+    } else {
+        None
+    }
+}
+
+fn save_window_geometry(state_dir: &Path, geometry: &WindowGeometry) {
+    let Ok(text) = serde_json::to_string_pretty(geometry) else {
+        return;
+    };
+    if std::fs::create_dir_all(state_dir).is_ok() {
+        let _ = std::fs::write(window_geometry_path(state_dir), text);
+    }
+}
+
+fn search_id() -> egui::Id {
+    egui::Id::unique("ax_global_search")
+}
+
+pub(crate) struct GuiApp {
     cfg: Config,
     config_path: PathBuf,
     view: View,
@@ -137,7 +295,7 @@ struct GuiApp {
     mcps: Vec<McpInfo>,
     runtimes: Vec<RuntimeInfo>,
     sessions: Vec<SessionRecord>,
-    doctor: Option<String>,
+    doctor: Option<DoctorReport>,
     core_error: Option<String>,
     mcp_error: Option<String>,
     sessions_error: Option<String>,
@@ -155,22 +313,49 @@ struct GuiApp {
     mcp_rx: Option<Receiver<std::result::Result<Vec<McpInfo>, String>>>,
     runtimes_rx: Option<Receiver<std::result::Result<Vec<RuntimeInfo>, String>>>,
     sessions_rx: Option<Receiver<std::result::Result<Vec<SessionRecord>, String>>>,
-    doctor_rx: Option<Receiver<std::result::Result<String, String>>>,
+    doctor_rx: Option<Receiver<std::result::Result<DoctorReport, String>>>,
+    skill_filter: SkillFilter,
+    skill_assign_workspace: String,
+    skill_assign_mode: SkillMode,
+    skill_assign_role: String,
+    skill_assign_infrastructure: bool,
+    skill_doc_cache: Option<SkillDocCache>,
+    mcp_verified_at: Option<u64>,
+    session_preview: Option<SessionPreview>,
+    show_doctor_raw: bool,
+    settings_draft: SettingsDraft,
+    pending_confirmation: Option<PendingConfirmation>,
+    picker: Option<DirectoryPicker>,
+    window_geometry: Option<WindowGeometry>,
+    last_geometry_save: f64,
+    applied_density: UiDensity,
+    focus_search: bool,
 }
 
 pub(crate) fn run(cfg: Config) -> Result<()> {
+    let geometry = load_window_geometry(&cfg.state_dir);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("AXWorkspace")
+        .with_app_id("axworkspace")
+        .with_inner_size([1360.0, 840.0])
+        .with_min_inner_size([1060.0, 680.0]);
+    if let Some(geometry) = &geometry {
+        viewport = viewport
+            .with_position([geometry.x, geometry.y])
+            .with_inner_size([geometry.width.max(1060.0), geometry.height.max(680.0)]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([960.0, 620.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
-        "WSX - Agentic Workspace Manager",
+        "AXWorkspace",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(GuiApp::new(cfg)))
+            theme::apply_theme(&cc.egui_ctx, cfg.preferences.density);
+            let mut app = GuiApp::new(cfg);
+            app.window_geometry = geometry;
+            Ok(Box::new(app))
         }),
     )
     .map_err(|error| anyhow::anyhow!("no se pudo iniciar la GUI: {error}"))
@@ -178,6 +363,9 @@ pub(crate) fn run(cfg: Config) -> Result<()> {
 
 impl GuiApp {
     fn new(cfg: Config) -> Self {
+        let draft = SettingsDraft::from_config(&cfg);
+        let launch_runtime = cfg.effective_runtime();
+        let applied_density = cfg.preferences.density;
         let mut app = Self {
             cfg,
             config_path: config::config_path(),
@@ -195,18 +383,34 @@ impl GuiApp {
             doctor_error: None,
             selected_workspace: None,
             selected_skill: None,
-            launch_runtime: RuntimeKind::Opencode,
+            launch_runtime,
             launch_complexity: Complexity::Standard,
             launch_profile: Profile::Development,
             launch_task: String::new(),
             preview: None,
-            status: "Cargando discovery, MCPs, runtimes y diagnóstico...".into(),
+            status: "Cargando workspaces, skills, MCPs, runtimes y diagnóstico…".into(),
             status_error: false,
             core_rx: None,
             mcp_rx: None,
             runtimes_rx: None,
             sessions_rx: None,
             doctor_rx: None,
+            skill_filter: SkillFilter::All,
+            skill_assign_workspace: String::new(),
+            skill_assign_mode: SkillMode::Required,
+            skill_assign_role: String::new(),
+            skill_assign_infrastructure: false,
+            skill_doc_cache: None,
+            mcp_verified_at: None,
+            session_preview: None,
+            show_doctor_raw: false,
+            settings_draft: draft,
+            pending_confirmation: None,
+            picker: None,
+            window_geometry: None,
+            last_geometry_save: 0.0,
+            applied_density,
+            focus_search: false,
         };
         app.spawn_core();
         app.spawn_mcps();
@@ -253,7 +457,7 @@ impl GuiApp {
                     let skill_count = data.skills.len();
                     let _ = tx.send(Ok(data));
                     let _ = doctor_tx.send(
-                        registry::doctor_with_counts(&cfg, workspace_count, skill_count)
+                        registry::doctor_report(&cfg, workspace_count, skill_count)
                             .map_err(|e| format!("{e:#}")),
                     );
                 }
@@ -303,15 +507,13 @@ impl GuiApp {
         self.doctor_error = None;
         thread::spawn(move || {
             let _ = tx.send(
-                registry::doctor_with_counts(&cfg, workspace_count, skill_count)
+                registry::doctor_report(&cfg, workspace_count, skill_count)
                     .map_err(|e| format!("{e:#}")),
             );
         });
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        let mut pending = false;
-
         match poll_slot(&mut self.core_rx) {
             PollState::Done(data) => {
                 self.workspaces = data.workspaces;
@@ -335,7 +537,7 @@ impl GuiApp {
                 }
                 self.set_status(
                     format!(
-                        "Discovery actualizado: {} workspaces, {} skills.",
+                        "Discovery actualizado: {} workspaces y {} skills.",
                         self.workspaces.len(),
                         self.skills.len()
                     ),
@@ -361,6 +563,7 @@ impl GuiApp {
                     .count();
                 self.mcps = infos;
                 self.mcp_error = None;
+                self.mcp_verified_at = Some(session::now_ms());
                 self.set_status(
                     format!("MCPs verificados: {connected} conectados, {failed} con error."),
                     false,
@@ -394,8 +597,8 @@ impl GuiApp {
         }
 
         match poll_slot(&mut self.doctor_rx) {
-            PollState::Done(output) => {
-                self.doctor = Some(output);
+            PollState::Done(report) => {
+                self.doctor = Some(report);
                 self.doctor_error = None;
             }
             PollState::Failed(error) => {
@@ -405,9 +608,88 @@ impl GuiApp {
             PollState::Pending => {}
         }
 
-        pending |= self.any_loading();
-        if pending {
+        if self.any_loading() {
             ctx.request_repaint_after(Duration::from_millis(120));
+        }
+    }
+
+    fn persist_config(
+        &mut self,
+        new_cfg: Config,
+        success: String,
+        refresh: ConfigRefresh,
+    ) -> bool {
+        match config::save_to(&self.config_path, &new_cfg) {
+            Ok(()) => {
+                self.cfg = new_cfg;
+                self.settings_draft = SettingsDraft::from_config(&self.cfg);
+                self.launch_runtime = self.cfg.effective_runtime();
+                match refresh {
+                    ConfigRefresh::None => {}
+                    ConfigRefresh::Mcps => self.spawn_mcps(),
+                    ConfigRefresh::All => {
+                        self.spawn_core();
+                        self.spawn_mcps();
+                        self.spawn_runtimes();
+                    }
+                }
+                self.set_status(success, false);
+                true
+            }
+            Err(error) => {
+                self.set_status(
+                    format!("No se pudo guardar la configuración de AXWorkspace: {error:#}"),
+                    true,
+                );
+                false
+            }
+        }
+    }
+
+    fn reload_config_now(&mut self) {
+        match config::load() {
+            Ok(cfg) => {
+                self.cfg = cfg;
+                self.config_path = config::config_path();
+                self.settings_draft = SettingsDraft::from_config(&self.cfg);
+                self.launch_runtime = self.cfg.effective_runtime();
+                self.preview = None;
+                self.spawn_core();
+                self.spawn_mcps();
+                self.spawn_runtimes();
+                self.set_status("Configuración recargada.", false);
+            }
+            Err(error) => {
+                self.set_status(format!("Error de configuración: {error:#}"), true)
+            }
+        }
+    }
+
+    fn do_launch(&mut self, request: LaunchRequest) {
+        match crate::launch_workspace(
+            &self.cfg,
+            &request.workspace,
+            request.runtime,
+            request.task.clone(),
+            request.complexity,
+            request.profile,
+        ) {
+            Ok(outcome) => {
+                self.set_status(
+                    format!(
+                        "{} lanzado en {} (pid {}). Contexto: {}",
+                        request.runtime,
+                        request.workspace,
+                        outcome.pid,
+                        outcome.manifest_path.display()
+                    ),
+                    false,
+                );
+                self.spawn_sessions();
+            }
+            Err(error) => {
+                self.set_status(format!("No se pudo lanzar el agente: {error:#}"), true)
+            }
         }
     }
 
@@ -417,6 +699,9 @@ impl GuiApp {
                 Action::SetView(view) => {
                     self.view = view;
                     self.search.clear();
+                    if view == View::Settings {
+                        self.sync_settings_draft_if_clean();
+                    }
                 }
                 Action::SelectWorkspace(name) => {
                     if self.selected_workspace.as_deref() != Some(name.as_str()) {
@@ -426,44 +711,47 @@ impl GuiApp {
                     }
                 }
                 Action::SelectSkill(name) => {
-                    self.selected_skill = Some(name);
+                    if self.selected_skill.as_deref() != Some(name.as_str()) {
+                        self.selected_skill = Some(name);
+                        self.skill_assign_workspace = self
+                            .workspaces
+                            .first()
+                            .map(|workspace| workspace.name.clone())
+                            .unwrap_or_else(|| "__general__".to_owned());
+                        self.skill_assign_mode = SkillMode::Required;
+                        self.skill_assign_role.clear();
+                        self.skill_assign_infrastructure = false;
+                    }
                 }
                 Action::RefreshAll => {
                     self.spawn_core();
                     self.spawn_mcps();
                     self.spawn_runtimes();
-                    self.set_status("Actualizando datos...", false);
+                    self.set_status("Actualizando datos…", false);
                 }
                 Action::RefreshMcp => {
                     self.spawn_mcps();
-                    self.set_status("Probando MCPs contra el runtime...", false);
+                    self.set_status("Probando MCPs contra el runtime…", false);
                 }
                 Action::RefreshRuntimes => {
                     self.spawn_runtimes();
-                    self.set_status("Detectando runtimes...", false);
+                    self.set_status("Detectando runtimes…", false);
                 }
                 Action::RefreshSessions => {
                     self.spawn_sessions();
-                    self.set_status("Actualizando historial...", false);
+                    self.set_status("Actualizando historial…", false);
                 }
                 Action::RefreshDoctor => {
                     self.spawn_doctor();
-                    self.set_status("Ejecutando diagnóstico...", false);
+                    self.set_status("Ejecutando diagnóstico…", false);
                 }
-                Action::ReloadConfig => match config::load() {
-                    Ok(cfg) => {
-                        self.cfg = cfg;
-                        self.config_path = config::config_path();
-                        self.preview = None;
-                        self.spawn_core();
-                        self.spawn_mcps();
-                        self.spawn_runtimes();
-                        self.set_status("Configuración recargada.", false);
+                Action::ReloadConfig => {
+                    if self.settings_is_dirty() {
+                        self.pending_confirmation = Some(PendingConfirmation::ReloadConfig);
+                    } else {
+                        self.reload_config_now();
                     }
-                    Err(error) => {
-                        self.set_status(format!("Error de configuración: {error:#}"), true)
-                    }
-                },
+                }
                 Action::Preview(request) => {
                     match context::resolve_context(
                         &self.cfg,
@@ -475,15 +763,10 @@ impl GuiApp {
                     ) {
                         Ok(manifest) => match serde_json::to_string_pretty(&manifest) {
                             Ok(json) => {
-                                self.preview = Some(ContextPreview {
-                                    workspace: manifest.workspace.name.clone(),
-                                    runtime: manifest.runtime.clone(),
-                                    complexity: manifest.complexity.to_string(),
-                                    profile: manifest.profile.to_string(),
-                                    json,
-                                });
+                                let workspace = manifest.workspace.name.clone();
+                                self.preview = Some(ContextPreview { manifest, json });
                                 self.set_status(
-                                    format!("Contexto resuelto para {}.", manifest.workspace.name),
+                                    format!("Contexto resuelto para {workspace}."),
                                     false,
                                 );
                             }
@@ -496,31 +779,21 @@ impl GuiApp {
                             .set_status(format!("No se pudo resolver contexto: {error:#}"), true),
                     }
                 }
-                Action::Launch(request) => match crate::launch_workspace(
-                    &self.cfg,
-                    &request.workspace,
-                    request.runtime,
-                    request.task.clone(),
-                    request.complexity,
-                    request.profile,
-                ) {
-                    Ok(outcome) => {
+                Action::Launch(request) => {
+                    let sensitive = matches!(
+                        request.profile,
+                        Profile::Deploy | Profile::Infrastructure
+                    );
+                    if sensitive && self.cfg.preferences.confirm_sensitive_launch {
+                        self.pending_confirmation = Some(PendingConfirmation::Launch(request));
                         self.set_status(
-                            format!(
-                                "{} lanzado en {} (pid {}). Contexto: {}",
-                                request.runtime,
-                                request.workspace,
-                                outcome.pid,
-                                outcome.manifest_path.display()
-                            ),
+                            "Perfil sensible: confirmá el lanzamiento para continuar.",
                             false,
                         );
-                        self.spawn_sessions();
+                    } else {
+                        self.do_launch(request);
                     }
-                    Err(error) => {
-                        self.set_status(format!("No se pudo lanzar el agente: {error:#}"), true)
-                    }
-                },
+                }
                 Action::OpenShell(name) => {
                     let Some(ws) = self.workspaces.iter().find(|w| w.name == name) else {
                         self.set_status(format!("Workspace no encontrado: {name}"), true);
@@ -552,78 +825,156 @@ impl GuiApp {
                         self.set_status(format!("No se pudo abrir el archivo: {error}"), true)
                     }
                 },
+                Action::OpenVsCode(path) => match runtime::open_visual_studio_code(&path) {
+                    Ok(()) => self
+                        .set_status(format!("VS Code abierto en {}", path.display()), false),
+                    Err(error) => self
+                        .set_status(format!("No se pudo abrir VS Code: {error:#}"), true),
+                },
+                Action::OpenUrl(url) => match runtime::open_url(&url) {
+                    Ok(()) => self.set_status(format!("Abriendo {url} en el navegador."), false),
+                    Err(error) => {
+                        self.set_status(format!("No se pudo abrir la URL: {error:#}"), true)
+                    }
+                },
+                Action::ToggleFavorite(name) => {
+                    let mut new_cfg = self.cfg.clone();
+                    if let Some(pos) = new_cfg
+                        .favorites
+                        .iter()
+                        .position(|favorite| favorite.eq_ignore_ascii_case(&name))
+                    {
+                        new_cfg.favorites.remove(pos);
+                        self.persist_config(
+                            new_cfg,
+                            format!("{name} quitado de favoritos."),
+                            ConfigRefresh::None,
+                        );
+                    } else {
+                        new_cfg.favorites.push(name.clone());
+                        self.persist_config(
+                            new_cfg,
+                            format!("{name} agregado a favoritos."),
+                            ConfigRefresh::None,
+                        );
+                    }
+                }
+                Action::SaveMcpPolicy { name, policy } => {
+                    let mut new_cfg = self.cfg.clone();
+                    new_cfg.mcp_policies.insert(name.clone(), policy);
+                    let label = views::mcp_policy_label(policy);
+                    self.persist_config(
+                        new_cfg,
+                        format!("Política de {name} guardada como «{label}». Verificando MCPs…"),
+                        ConfigRefresh::Mcps,
+                    );
+                }
+                Action::SetDefaultRuntime(kind) => {
+                    let mut new_cfg = self.cfg.clone();
+                    new_cfg.default_runtime = if kind == RuntimeKind::Opencode {
+                        None
+                    } else {
+                        Some(kind)
+                    };
+                    self.launch_runtime = kind;
+                    self.persist_config(
+                        new_cfg,
+                        format!("Runtime predeterminado: {}.", runtime_label(kind)),
+                        ConfigRefresh::None,
+                    );
+                }
+                Action::AssignSkill(request) => {
+                    let mut new_cfg = self.cfg.clone();
+                    let existing = new_cfg.assignments.iter_mut().find(|assignment| {
+                        (assignment.skill.eq_ignore_ascii_case(&request.skill_dir)
+                            || assignment.skill.eq_ignore_ascii_case(&request.skill_name))
+                            && match (&assignment.workspace, &request.workspace) {
+                                (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+                                (None, None) => true,
+                                _ => false,
+                            }
+                    });
+                    let target = request.workspace.clone().unwrap_or_else(|| "General".to_owned());
+                    if let Some(assignment) = existing {
+                        assignment.mode = request.mode;
+                        assignment.role = request.role.clone();
+                        assignment.infrastructure = request.infrastructure;
+                        self.persist_config(
+                            new_cfg,
+                            format!(
+                                "Asociación de {} en {target} actualizada.",
+                                request.skill_name
+                            ),
+                            ConfigRefresh::None,
+                        );
+                    } else {
+                        new_cfg.assignments.push(Assignment {
+                            skill: request.skill_dir.clone(),
+                            workspace: request.workspace.clone(),
+                            role: request.role.clone(),
+                            infrastructure: request.infrastructure,
+                            note: String::new(),
+                            mode: request.mode,
+                        });
+                        self.persist_config(
+                            new_cfg,
+                            format!(
+                                "{} asociado a {target} como {}.",
+                                request.skill_name, request.mode
+                            ),
+                            ConfigRefresh::None,
+                        );
+                    }
+                }
+                Action::RemoveAssignment(index) => {
+                    self.pending_confirmation = Some(PendingConfirmation::RemoveAssignment(index));
+                }
+                Action::OpenManifest(path) => match std::fs::read_to_string(&path) {
+                    Ok(json) => {
+                        self.session_preview = Some(SessionPreview {
+                            path: path.clone(),
+                            json,
+                        });
+                        self.set_status(
+                            format!("Manifest abierto: {}", path.display()),
+                            false,
+                        );
+                    }
+                    Err(error) => self.set_status(
+                        format!("No se pudo leer el manifiesto {}: {error}", path.display()),
+                        true,
+                    ),
+                },
+                Action::ReuseSession(record) => self.prepare_session_from_record(record),
+                Action::CopyText(text) => match copy_to_clipboard(&text) {
+                    Ok(()) => self.set_status("Salida copiada al portapapeles.", false),
+                    Err(error) => {
+                        self.set_status(format!("No se pudo copiar al portapapeles: {error:#}"), true)
+                    }
+                },
+                Action::ConfirmPending => {
+                    if let Some(pending) = self.pending_confirmation.take() {
+                        match pending {
+                            PendingConfirmation::Launch(request) => self.do_launch(request),
+                            PendingConfirmation::SaveSettings => self.save_settings_now(),
+                            PendingConfirmation::ReloadConfig => self.reload_config_now(),
+                            PendingConfirmation::RemoveAssignment(index) => {
+                                self.remove_assignment_now(index)
+                            }
+                        }
+                    }
+                }
+                Action::CancelPending => {
+                    self.pending_confirmation = None;
+                    self.set_status("Operación cancelada.", false);
+                }
             }
         }
     }
 
-    fn nav(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        ui.add_space(14.0);
-        ui.label(
-            RichText::new("Navegación")
-                .small()
-                .strong()
-                .color(MUTED_COLOR),
-        );
-        for view in View::ALL {
-            let selected = self.view == view;
-            if ui.selectable_label(selected, view.label()).clicked() {
-                actions.push(Action::SetView(view));
-            }
-            ui.add_space(2.0);
-        }
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            ui.label(RichText::new("Rust + egui").small().color(MUTED_COLOR));
-            ui.add_space(8.0);
-        });
-    }
-
-    fn render_central(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        ui.horizontal(|ui| {
-            ui.heading(self.view.label());
-            if self.any_loading() {
-                ui.spinner();
-            }
-        });
-        ui.label(RichText::new(self.view.subtitle()).color(MUTED_COLOR));
-        ui.add_space(6.0);
-        ui.separator();
-        match self.view {
-            View::Workspaces => self.render_workspaces(ui, actions),
-            View::Skills => self.render_skills(ui, actions),
-            View::Mcps => self.render_mcps(ui, actions),
-            View::Runtimes => self.render_runtimes(ui, actions),
-            View::Sessions => self.render_sessions(ui, actions),
-            View::Diagnostics => self.render_doctor(ui, actions),
-            View::Settings => self.render_settings(ui, actions),
-        }
-    }
-
-    fn render_workspaces(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        if let Some(error) = &self.core_error {
-            ui.colored_label(ERR_COLOR, error);
-            ui.add_space(4.0);
-        }
-        ui.horizontal(|ui| {
-            ui.label("Buscar:");
-            ui.text_edit_singleline(&mut self.search);
-            if ui.button("Limpiar").clicked() {
-                self.search.clear();
-            }
-        });
-        if self.workspaces.is_empty() {
-            if self.core_rx.is_some() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Cargando workspaces...");
-                });
-            } else {
-                ui.label("Sin workspaces detectados.");
-            }
-            return;
-        }
+    fn filtered_workspace_names(&self) -> Vec<String> {
         let query = self.search.trim().to_lowercase();
-        let filtered: Vec<&Workspace> = self
-            .workspaces
+        self.workspaces
             .iter()
             .filter(|workspace| {
                 query.is_empty()
@@ -633,599 +984,399 @@ impl GuiApp {
                         .as_deref()
                         .is_some_and(|alias| alias.to_lowercase().contains(&query))
                     || workspace.branch.to_lowercase().contains(&query)
+                    || workspace.stack.join(" ").to_lowercase().contains(&query)
             })
-            .collect();
-        ui.label(format!(
-            "{} de {} workspaces",
-            filtered.len(),
-            self.workspaces.len()
-        ));
-        ui.add_space(4.0);
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                for ws in filtered {
-                    let selected = self.selected_workspace.as_deref() == Some(ws.name.as_str());
-                    let label = match &ws.alias {
-                        Some(alias) => format!("{} ({})", ws.name, alias),
-                        None => ws.name.clone(),
-                    };
-                    if ui
-                        .selectable_label(selected, RichText::new(label).strong())
-                        .clicked()
-                    {
-                        actions.push(Action::SelectWorkspace(ws.name.clone()));
-                    }
-                    let state = if ws.dirty { "dirty" } else { "clean" };
-                    let mut detail =
-                        format!("{} | {} | {} worktree(s)", ws.branch, state, ws.worktrees);
-                    if !ws.stack.is_empty() {
-                        detail.push_str(" | ");
-                        detail.push_str(&ws.stack.join(", "));
-                    }
-                    ui.label(RichText::new(detail).small().color(if ws.dirty {
-                        WARN_COLOR
-                    } else {
-                        MUTED_COLOR
-                    }));
-                    ui.add_space(6.0);
-                }
-            });
+            .map(|workspace| workspace.name.clone())
+            .collect()
     }
 
-    fn render_skills(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        ui.horizontal(|ui| {
-            ui.label("Buscar:");
-            ui.text_edit_singleline(&mut self.search);
-            if ui.button("Limpiar").clicked() {
-                self.search.clear();
-            }
-        });
-        if self.skills.is_empty() {
-            if self.core_rx.is_some() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Cargando skills...");
-                });
-            } else {
-                ui.label("Sin skills válidas detectadas.");
-            }
-            return;
-        }
+    fn filtered_skill_names(&self) -> Vec<String> {
         let query = self.search.trim().to_lowercase();
-        let filtered: Vec<&Skill> = self
-            .skills
+        self.skills
             .iter()
             .filter(|skill| {
-                query.is_empty()
-                    || skill.name.to_lowercase().contains(&query)
-                    || skill.dir_name.to_lowercase().contains(&query)
-                    || skill
-                        .description
-                        .as_deref()
-                        .is_some_and(|description| description.to_lowercase().contains(&query))
-            })
-            .collect();
-        ui.label(format!(
-            "{} de {} skills",
-            filtered.len(),
-            self.skills.len()
-        ));
-        ui.add_space(4.0);
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                for skill in filtered {
-                    let selected = self.selected_skill.as_deref() == Some(skill.name.as_str());
-                    let label = if skill.dir_name == skill.name {
-                        skill.name.clone()
-                    } else {
-                        format!("{}  <-  {}", skill.name, skill.dir_name)
-                    };
-                    if ui.selectable_label(selected, label).clicked() {
-                        actions.push(Action::SelectSkill(skill.name.clone()));
-                    }
-                    if let Some(description) = &skill.description {
-                        let short: String = description.chars().take(120).collect();
-                        ui.label(RichText::new(short).small().color(MUTED_COLOR));
-                    }
-                    ui.add_space(6.0);
-                }
-            });
-    }
-
-    fn render_mcps(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        ui.horizontal(|ui| {
-            if ui.button("Probar MCPs").clicked() {
-                actions.push(Action::RefreshMcp);
-            }
-            if self.mcp_rx.is_some() {
-                ui.spinner();
-                ui.label("Probando...");
-            }
-        });
-        if let Some(error) = &self.mcp_error {
-            ui.colored_label(ERR_COLOR, error);
-            ui.add_space(4.0);
-        }
-        if self.mcps.is_empty() {
-            if self.mcp_rx.is_some() {
-                ui.label("Consultando configuración y estado de MCPs...");
-            } else {
-                ui.label("Sin MCPs detectados.");
-            }
-            return;
-        }
-        let query = self.search.trim().to_lowercase();
-        let filtered: Vec<&McpInfo> = self
-            .mcps
-            .iter()
-            .filter(|info| query.is_empty() || info.name.to_lowercase().contains(&query))
-            .collect();
-        ui.label(format!("{} de {} MCPs", filtered.len(), self.mcps.len()));
-        ui.add_space(6.0);
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                for info in filtered {
-                    egui::Frame::new()
-                        .inner_margin(10.0)
-                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.strong(&info.name);
-                                ui.colored_label(
-                                    status_color(info.status),
-                                    info.status.to_string().to_uppercase(),
-                                );
-                                ui.label(format!("policy: {}", info.policy));
-                            });
-                            ui.label(format!(
-                                "configured: {} | enabled: {} | transport: {}",
-                                yes_no(info.configured),
-                                yes_no(info.effective_enabled),
-                                info.transport
-                            ));
-                            ui.label(
-                                RichText::new(format!("source: {}", info.source))
-                                    .small()
-                                    .color(MUTED_COLOR),
-                            );
-                            ui.monospace(&info.detail);
-                        });
-                    ui.add_space(8.0);
-                }
-            });
-    }
-
-    fn render_runtimes(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        ui.horizontal(|ui| {
-            if ui.button("Detectar runtimes").clicked() {
-                actions.push(Action::RefreshRuntimes);
-            }
-            if self.runtimes_rx.is_some() {
-                ui.spinner();
-            }
-        });
-        if self.runtimes.is_empty() {
-            ui.label("Detectando runtimes...");
-            return;
-        }
-        ui.add_space(6.0);
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                for info in &self.runtimes {
-                    egui::Frame::new()
-                        .inner_margin(10.0)
-                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.strong(runtime_label(info.runtime));
-                                ui.colored_label(
-                                    if info.available { OK_COLOR } else { ERR_COLOR },
-                                    if info.available {
-                                        "DISPONIBLE"
-                                    } else {
-                                        "NO DISPONIBLE"
-                                    },
-                                );
-                                ui.label(format!("prioridad {}", info.priority));
-                            });
-                            ui.label(format!(
-                                "versión: {}",
-                                info.version.as_deref().unwrap_or("-")
-                            ));
-                            ui.monospace(
-                                info.executable
-                                    .as_deref()
-                                    .map(|path| path.display().to_string())
-                                    .unwrap_or_else(|| "-".into()),
-                            );
-                        });
-                    ui.add_space(8.0);
-                }
-            });
-    }
-
-    fn render_sessions(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        ui.horizontal(|ui| {
-            if ui.button("Actualizar historial").clicked() {
-                actions.push(Action::RefreshSessions);
-            }
-            if self.sessions_rx.is_some() {
-                ui.spinner();
-            }
-        });
-        if let Some(error) = &self.sessions_error {
-            ui.colored_label(ERR_COLOR, error);
-            ui.add_space(4.0);
-        }
-        if self.sessions.is_empty() {
-            ui.label("Sin sesiones registradas.");
-            return;
-        }
-        ui.add_space(6.0);
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                for record in &self.sessions {
-                    egui::Frame::new()
-                        .inner_margin(10.0)
-                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.strong(&record.workspace);
-                                ui.label(
-                                    RichText::new(session::format_timestamp(record.timestamp_ms))
-                                        .small()
-                                        .color(MUTED_COLOR),
-                                );
-                            });
-                            ui.label(format!(
-                                "{} | {} | {} / {}",
-                                record.runtime, record.profile, record.complexity, record.workspace
-                            ));
-                            if let Some(task) = &record.task {
-                                if !task.is_empty() {
-                                    ui.label(format!("tarea: {task}"));
-                                }
-                            }
-                            if let Some(manifest) = &record.context_manifest {
-                                ui.horizontal(|ui| {
-                                    ui.monospace(manifest.display().to_string());
-                                    if ui.button("Abrir manifiesto").clicked() {
-                                        actions.push(Action::OpenFile(manifest.clone()));
-                                    }
-                                });
-                            }
-                        });
-                    ui.add_space(8.0);
-                }
-            });
-    }
-
-    fn render_doctor(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        ui.horizontal(|ui| {
-            if ui.button("Ejecutar diagnóstico").clicked() {
-                actions.push(Action::RefreshDoctor);
-            }
-            if self.doctor_rx.is_some() {
-                ui.spinner();
-                ui.label("Ejecutando...");
-            }
-        });
-        if let Some(error) = &self.doctor_error {
-            ui.colored_label(ERR_COLOR, error);
-            ui.add_space(4.0);
-        }
-        if let Some(output) = &self.doctor {
-            ui.add_space(6.0);
-            egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-                ui.monospace(output);
-            });
-        } else if self.doctor_rx.is_some() {
-            ui.label("Recolectando diagnóstico...");
-        } else {
-            ui.label("Sin diagnóstico disponible.");
-        }
-    }
-
-    fn render_settings(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("Abrir config.toml").clicked() {
-                        actions.push(Action::OpenFile(self.config_path.clone()));
-                    }
-                    if ui.button("Recargar config").clicked() {
-                        actions.push(Action::ReloadConfig);
-                    }
-                    if ui.button("Abrir carpeta de estado").clicked() {
-                        actions.push(Action::OpenFolder(self.cfg.state_dir.clone()));
-                    }
-                });
-                ui.add_space(10.0);
-                egui::Grid::new("settings_paths")
-                    .num_columns(2)
-                    .striped(true)
-                    .spacing([18.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Config");
-                        ui.monospace(self.config_path.display().to_string());
-                        ui.end_row();
-                        ui.label("Root");
-                        ui.monospace(self.cfg.root.display().to_string());
-                        ui.end_row();
-                        ui.label("Skills dir");
-                        ui.monospace(self.cfg.skills_dir.display().to_string());
-                        ui.end_row();
-                        ui.label("State dir");
-                        ui.monospace(self.cfg.state_dir.display().to_string());
-                        ui.end_row();
-                        ui.label("OpenCode config");
-                        ui.monospace(self.cfg.opencode_config_path().display().to_string());
-                        ui.end_row();
-                        ui.label("Codex config");
-                        ui.monospace(self.cfg.codex_config_path().display().to_string());
-                        ui.end_row();
-                    });
-                ui.add_space(12.0);
-                ui.label(
-                    RichText::new("WSX no modifica configuraciones globales de agentes.")
-                        .color(MUTED_COLOR),
-                );
-
-                ui.add_space(14.0);
-                ui.heading("Políticas MCP");
-                if self.cfg.mcp_policies.is_empty() {
-                    ui.label("Sin políticas explícitas.");
-                } else {
-                    for (name, policy) in &self.cfg.mcp_policies {
-                        ui.label(format!("{name}: {policy}"));
-                    }
-                }
-
-                ui.add_space(10.0);
-                ui.heading("Aliases");
-                if self.cfg.aliases.is_empty() {
-                    ui.label("Sin aliases configurados.");
-                } else {
-                    for (alias, target) in &self.cfg.aliases {
-                        ui.label(format!("{alias} -> {target}"));
-                    }
-                }
-
-                ui.add_space(10.0);
-                ui.heading("Asignaciones");
-                if self.cfg.assignments.is_empty() {
-                    ui.label("Sin asignaciones configuradas.");
-                } else {
-                    for assignment in &self.cfg.assignments {
-                        let target = assignment
-                            .workspace
-                            .as_deref()
-                            .unwrap_or("(infraestructura)");
-                        ui.label(format!(
-                            "{} -> {} | rol: {}{}",
-                            assignment.skill,
-                            target,
-                            assignment.role,
-                            if assignment.infrastructure {
-                                " | requiere autorización"
-                            } else {
-                                ""
-                            }
-                        ));
-                    }
-                }
-
-                ui.add_space(10.0);
-                ui.heading("Skills pendientes de revisión");
-                if self.cfg.pending_skill_review.is_empty() {
-                    ui.label("Ninguna.");
-                } else {
-                    for skill in &self.cfg.pending_skill_review {
-                        ui.label(skill);
-                    }
-                }
-            });
-    }
-
-    fn workspace_detail(&mut self, ui: &mut egui::Ui, ws: &Workspace, actions: &mut Vec<Action>) {
-        let form_before = (
-            self.launch_runtime,
-            self.launch_complexity,
-            self.launch_profile,
-            self.launch_task.clone(),
-        );
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                ui.heading(&ws.name);
-                if let Some(alias) = &ws.alias {
-                    ui.label(RichText::new(format!("alias: {alias}")).color(MUTED_COLOR));
-                }
-                ui.monospace(ws.path.display().to_string());
-                ui.add_space(6.0);
-                ui.label(format!(
-                    "Rama: {} | {}",
-                    ws.branch,
-                    if ws.dirty { "dirty" } else { "clean" }
-                ));
-                if ws.dirty {
-                    ui.colored_label(WARN_COLOR, "Hay cambios sin commitear en este workspace.");
-                }
-                if let Some(remote) = &ws.remote {
-                    ui.label(format!("Remote: {remote}"));
-                }
-                ui.label(format!(
-                    "Stack: {}",
-                    if ws.stack.is_empty() {
-                        "-".into()
-                    } else {
-                        ws.stack.join(", ")
-                    }
-                ));
-                ui.label(format!("Worktrees: {}", ws.worktrees));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Abrir terminal").clicked() {
-                        actions.push(Action::OpenShell(ws.name.clone()));
-                    }
-                    if ui.button("Abrir carpeta").clicked() {
-                        actions.push(Action::OpenFolder(ws.path.clone()));
-                    }
-                });
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.heading("Lanzar agente");
-                ui.add_space(6.0);
-
-                let runtime_text = runtime_label(self.launch_runtime);
-                egui::ComboBox::from_label("Runtime")
-                    .selected_text(runtime_text)
-                    .show_ui(ui, |ui| {
-                        for kind in [RuntimeKind::Opencode, RuntimeKind::Codex, RuntimeKind::Hermes]
-                        {
-                            ui.selectable_value(&mut self.launch_runtime, kind, runtime_label(kind));
-                        }
-                    });
-                let complexity_text = self.launch_complexity.to_string();
-                egui::ComboBox::from_label("Complejidad")
-                    .selected_text(complexity_text)
-                    .show_ui(ui, |ui| {
-                        for complexity in
-                            [Complexity::Fast, Complexity::Standard, Complexity::Deep]
-                        {
-                            ui.selectable_value(
-                                &mut self.launch_complexity,
-                                complexity,
-                                complexity.to_string(),
-                            );
-                        }
-                    });
-                let profile_text = self.launch_profile.to_string();
-                egui::ComboBox::from_label("Perfil")
-                    .selected_text(profile_text)
-                    .show_ui(ui, |ui| {
-                        for profile in [
-                            Profile::Development,
-                            Profile::Review,
-                            Profile::Debug,
-                            Profile::Deploy,
-                            Profile::Infrastructure,
-                        ] {
-                            ui.selectable_value(
-                                &mut self.launch_profile,
-                                profile,
-                                profile.to_string(),
-                            );
-                        }
-                    });
-                ui.label("Tarea (opcional)");
-                ui.text_edit_singleline(&mut self.launch_task);
-                if matches!(
-                    self.launch_profile,
-                    Profile::Deploy | Profile::Infrastructure
+                if !views::skill_matches_filter(
+                    self.skill_filter,
+                    &views::skill_categories(&self.cfg, skill),
                 ) {
-                    ui.add_space(4.0);
-                    ui.colored_label(
-                        WARN_COLOR,
-                        "Perfil sensible: el manifiesto no autoriza operaciones remotas ni cambios productivos.",
-                    );
+                    return false;
                 }
-                ui.add_space(8.0);
-                let task = {
-                    let trimmed = self.launch_task.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_owned())
-                    }
-                };
-                let request = LaunchRequest {
-                    workspace: ws.name.clone(),
-                    runtime: self.launch_runtime,
-                    complexity: self.launch_complexity,
-                    profile: self.launch_profile,
-                    task,
-                };
-                ui.horizontal(|ui| {
-                    if ui.button("Previsualizar contexto").clicked() {
-                        actions.push(Action::Preview(request.clone()));
-                    }
-                    if ui.button("Lanzar agente").clicked() {
-                        actions.push(Action::Launch(request));
-                    }
-                });
-                if let Some(preview) = &self.preview {
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "Contexto resuelto: {} | {} | {} / {}",
-                            preview.workspace,
-                            preview.runtime,
-                            preview.profile,
-                            preview.complexity
-                        ))
-                        .strong(),
-                    );
-                    egui::ScrollArea::both()
-                        .max_height(260.0)
-                        .auto_shrink(false)
-                        .show(ui, |ui| {
-                            ui.monospace(&preview.json);
-                        });
+                if query.is_empty() {
+                    return true;
                 }
+                let mut values = vec![
+                    skill.name.as_str(),
+                    skill.dir_name.as_str(),
+                    skill.description.as_deref().unwrap_or(""),
+                ];
+                for assignment in views::skill_assignments(&self.cfg, skill) {
+                    values.push(assignment.workspace.as_deref().unwrap_or(""));
+                    values.push(assignment.role.as_str());
+                }
+                views::query_matches(&query, &values.to_vec())
+            })
+            .map(|skill| skill.name.clone())
+            .collect()
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let input = ctx.input(|i| {
+            (
+                i.modifiers.command,
+                i.key_pressed(Key::F5),
+                i.key_pressed(Key::F),
+                i.key_pressed(Key::R),
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::Escape),
+            )
+        });
+        let (command, f5, f_key, r_key, down, up, escape) = input;
+        if f5 {
+            actions.push(Action::RefreshAll);
+        }
+        if command && f_key {
+            self.focus_search = true;
+        }
+        if command && r_key {
+            actions.push(Action::RefreshAll);
+        }
+        if command {
+            let number_keys = [
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+                Key::Num7,
+            ];
+            let pressed = ctx.input(|i| {
+                number_keys
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, key)| i.key_pressed(*key).then_some(index))
+                    .collect::<Vec<_>>()
             });
-        let form_after = (
-            self.launch_runtime,
-            self.launch_complexity,
-            self.launch_profile,
-            self.launch_task.clone(),
-        );
-        if form_before != form_after {
-            self.preview = None;
+            for index in pressed {
+                if let Some(view) = View::ALL.get(index) {
+                    actions.push(Action::SetView(*view));
+                }
+            }
+        }
+        if escape {
+            if self.pending_confirmation.is_some() {
+                actions.push(Action::CancelPending);
+            } else if self.picker.is_some() {
+                self.picker = None;
+            } else if self.session_preview.is_some() {
+                self.session_preview = None;
+            } else if self.preview.is_some() {
+                self.preview = None;
+            }
+            return;
+        }
+        if !down && !up {
+            return;
+        }
+        let focused = ctx.memory(|memory| memory.focused());
+        let search_focused = focused == Some(search_id());
+        if !search_focused && focused.is_some() {
+            return;
+        }
+        match self.view {
+            View::Workspaces => {
+                let names = self.filtered_workspace_names();
+                if names.is_empty() {
+                    return;
+                }
+                let current = self
+                    .selected_workspace
+                    .as_ref()
+                    .and_then(|name| names.iter().position(|candidate| candidate == name))
+                    .unwrap_or(0);
+                let next = if down {
+                    (current + 1).min(names.len() - 1)
+                } else {
+                    current.saturating_sub(1)
+                };
+                if let Some(name) = names.get(next) {
+                    actions.push(Action::SelectWorkspace(name.clone()));
+                }
+            }
+            View::Skills => {
+                let names = self.filtered_skill_names();
+                if names.is_empty() {
+                    return;
+                }
+                let current = self
+                    .selected_skill
+                    .as_ref()
+                    .and_then(|name| names.iter().position(|candidate| candidate == name))
+                    .unwrap_or(0);
+                let next = if down {
+                    (current + 1).min(names.len() - 1)
+                } else {
+                    current.saturating_sub(1)
+                };
+                if let Some(name) = names.get(next) {
+                    actions.push(Action::SelectSkill(name.clone()));
+                }
+            }
+            _ => {}
         }
     }
 
-    fn skill_detail(&self, ui: &mut egui::Ui, skill: &Skill, actions: &mut Vec<Action>) {
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                ui.heading(&skill.name);
-                ui.label(
-                    RichText::new(format!("directorio: {}", skill.dir_name)).color(MUTED_COLOR),
-                );
-                let pending = self
-                    .cfg
-                    .pending_skill_review
+    fn maybe_save_geometry(&mut self, ctx: &egui::Context) {
+        let (outer, inner, now) = ctx.input(|i| {
+            let viewport = i.viewport();
+            (
+                viewport.outer_rect,
+                viewport.inner_rect,
+                i.time,
+            )
+        });
+        let (Some(outer), Some(inner)) = (outer, inner) else {
+            return;
+        };
+        let geometry = WindowGeometry {
+            x: outer.min.x,
+            y: outer.min.y,
+            width: inner.width(),
+            height: inner.height(),
+        };
+        let changed = self.window_geometry.as_ref().is_none_or(|old| {
+            (old.x - geometry.x).abs() > 1.0
+                || (old.y - geometry.y).abs() > 1.0
+                || (old.width - geometry.width).abs() > 1.0
+                || (old.height - geometry.height).abs() > 1.0
+        });
+        if changed && now - self.last_geometry_save > 1.0 {
+            save_window_geometry(&self.cfg.state_dir, &geometry);
+            self.window_geometry = Some(geometry);
+            self.last_geometry_save = now;
+        }
+    }
+
+    fn nav_badge(&self, view: View) -> Option<String> {
+        match view {
+            View::Workspaces if !self.workspaces.is_empty() => Some(self.workspaces.len().to_string()),
+            View::Skills if !self.skills.is_empty() => Some(self.skills.len().to_string()),
+            View::Mcps if !self.mcps.is_empty() => {
+                let connected = self
+                    .mcps
                     .iter()
-                    .any(|name| name == &skill.dir_name || name == &skill.name);
-                if pending {
-                    ui.colored_label(WARN_COLOR, "Pendiente de revisión.");
-                }
-                ui.add_space(8.0);
-                if ui.button("Abrir SKILL.md").clicked() {
-                    actions.push(Action::OpenFile(skill.file.clone()));
-                }
-                ui.add_space(8.0);
-                ui.monospace(skill.file.display().to_string());
-                ui.separator();
-                match &skill.description {
-                    Some(description) => {
-                        ui.label(description);
+                    .filter(|info| info.status == McpStatus::Connected)
+                    .count();
+                Some(format!("{connected}/{}", self.mcps.len()))
+            }
+            View::Runtimes if !self.runtimes.is_empty() => {
+                let available = self.runtimes.iter().filter(|info| info.available).count();
+                Some(format!("{available}/{}", self.runtimes.len()))
+            }
+            View::Sessions if !self.sessions.is_empty() => Some(self.sessions.len().to_string()),
+            _ => None,
+        }
+    }
+
+    fn nav(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("NAVEGACIÓN")
+                .small()
+                .strong()
+                .color(theme::TEXT_FAINT),
+        );
+        ui.add_space(8.0);
+        for view in View::ALL {
+            let selected = self.view == view;
+            let width = ui.available_width().max(120.0);
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(width, 38.0), egui::Sense::click());
+            if response.clicked() && !selected {
+                actions.push(Action::SetView(view));
+            }
+            let painter = ui.painter();
+            if selected {
+                painter.rect_filled(rect, CornerRadius::same(9), theme::accent_dim());
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(9),
+                    Stroke::new(1.0, theme::tint(theme::ACCENT, 130)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.rect_filled(
+                    egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+                    CornerRadius::same(2),
+                    theme::ACCENT,
+                );
+            } else if response.hovered() {
+                painter.rect_filled(rect, CornerRadius::same(9), theme::SURFACE);
+            }
+            let icon_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.min.x + 12.0, rect.center().y - 9.0),
+                egui::vec2(18.0, 18.0),
+            );
+            icons::paint(
+                painter,
+                icon_rect,
+                view.icon(),
+                if selected {
+                    theme::ACCENT_LIGHT
+                } else {
+                    theme::TEXT_MUTED
+                },
+            );
+            painter.text(
+                egui::pos2(rect.min.x + 40.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                view.label(),
+                egui::FontId::proportional(13.5),
+                if selected { theme::TEXT } else { theme::TEXT_MUTED },
+            );
+            if let Some(badge) = self.nav_badge(view) {
+                let font = egui::FontId::proportional(11.0);
+                let text_width = painter
+                    .layout_no_wrap(badge.clone(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                let badge_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.max.x - text_width - 20.0, rect.center().y - 10.0),
+                    egui::vec2(text_width + 12.0, 20.0),
+                );
+                painter.rect_filled(badge_rect, CornerRadius::same(255), theme::SURFACE_RAISED);
+                painter.text(
+                    badge_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    badge,
+                    font,
+                    theme::TEXT_MUTED,
+                );
+            }
+            ui.add_space(3.0);
+        }
+
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            widgets::show_card(ui, theme::SURFACE, false, |ui| {
+                // bottom_up invierte el orden visual: se agregan al revés.
+                ui.label(
+                    RichText::new("Los comandos list, status, doctor, context y launch siguen disponibles.")
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.monospace(RichText::new("wsx").color(theme::TEXT));
+                ui.label(
+                    RichText::new("CLI")
+                        .small()
+                        .strong()
+                        .color(theme::TEXT_FAINT),
+                );
+            });
+        });
+    }
+
+    fn render_pending_confirmation(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(pending) = self.pending_confirmation.clone() else {
+            return;
+        };
+        let (title, body, confirm_label) = match &pending {
+            PendingConfirmation::Launch(request) => (
+                "Confirmar lanzamiento sensible",
+                format!(
+                    "Vas a lanzar {} en {} con perfil {}. El manifiesto no autoriza deploys, cambios productivos ni operaciones remotas; esas acciones siguen necesitando autorización explícita en cada caso.",
+                    runtime_label(request.runtime),
+                    request.workspace,
+                    request.profile
+                ),
+                "Lanzar sesión",
+            ),
+            PendingConfirmation::SaveSettings => (
+                "Confirmar guardado de configuración",
+                "Se guardará la configuración personal de AXWorkspace. No se modifican configuraciones globales de agentes ni archivos SKILL.md originales.".to_owned(),
+                "Guardar configuración",
+            ),
+            PendingConfirmation::ReloadConfig => (
+                "Descartar cambios sin guardar",
+                "Tenés cambios en el formulario de Configuración. Si recargás ahora, esos cambios se descartan y se vuelve a leer config.toml.".to_owned(),
+                "Recargar y descartar",
+            ),
+            PendingConfirmation::RemoveAssignment(index) => {
+                let detail = self
+                    .cfg
+                    .assignments
+                    .get(*index)
+                    .map(|assignment| {
+                        format!(
+                            "Se quitará la asociación {} → {}.",
+                            assignment.skill,
+                            assignment.workspace.as_deref().unwrap_or("General")
+                        )
+                    })
+                    .unwrap_or_else(|| "Se quitará la asociación seleccionada.".to_owned());
+                ("Quitar asociación de skill", detail, "Quitar asociación")
+            }
+        };
+        let confirm_kind = if matches!(pending, PendingConfirmation::RemoveAssignment(_)) {
+            widgets::ButtonKind::Danger
+        } else {
+            widgets::ButtonKind::Primary
+        };
+        let mut open = true;
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(body).color(theme::TEXT_MUTED));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if widgets::action_button(
+                        ui,
+                        Some(Icon::Check),
+                        confirm_label,
+                        confirm_kind,
+                        true,
+                        0.0,
+                        "",
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::ConfirmPending);
                     }
-                    None => {
-                        ui.colored_label(MUTED_COLOR, "Sin descripción en frontmatter.");
+                    if widgets::action_button(
+                        ui,
+                        Some(Icon::Close),
+                        "Cancelar",
+                        widgets::ButtonKind::Ghost,
+                        true,
+                        0.0,
+                        "Esc",
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::CancelPending);
                     }
-                }
+                });
+            });
+        if !open {
+            actions.push(Action::CancelPending);
+        }
+    }
+
+    fn render_central(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        egui::Frame::new()
+            .fill(theme::BG)
+            .inner_margin(Margin::symmetric(18, 14))
+            .show(ui, |ui| match self.view {
+                View::Workspaces => self.render_workspaces(ui, actions),
+                View::Skills => self.render_skills(ui, actions),
+                View::Mcps => self.render_mcps(ui, actions),
+                View::Runtimes => self.render_runtimes(ui, actions),
+                View::Sessions => self.render_sessions(ui, actions),
+                View::Diagnostics => self.render_doctor(ui, actions),
+                View::Settings => self.render_settings(ui, actions),
             });
     }
 }
@@ -1234,7 +1385,12 @@ impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
+        if self.applied_density != self.cfg.preferences.density {
+            theme::apply_density(&ctx, self.cfg.preferences.density);
+            self.applied_density = self.cfg.preferences.density;
+        }
         let mut actions = Vec::new();
+        self.handle_shortcuts(&ctx, &mut actions);
 
         let selected_workspace = self
             .selected_workspace
@@ -1247,95 +1403,175 @@ impl eframe::App for GuiApp {
             .and_then(|name| self.skills.iter().find(|s| &s.name == name))
             .cloned();
 
-        egui::Panel::top("wsx_header").show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.heading("WSX");
-                ui.label(RichText::new("Agentic Workspace Manager").color(MUTED_COLOR));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Actualizar").clicked() {
-                        actions.push(Action::RefreshAll);
-                    }
-                    if self.any_loading() {
-                        ui.spinner();
-                    }
+        egui::Panel::top("ax_header")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SURFACE_DEEP)
+                    .inner_margin(Margin::symmetric(16, 10)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (logo, _) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect_filled(logo, CornerRadius::same(10), theme::ACCENT);
+                    painter.text(
+                        logo.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "AX",
+                        egui::FontId::proportional(14.0),
+                        Color32::WHITE,
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("AXWorkspace")
+                                .strong()
+                                .size(16.0)
+                                .color(theme::TEXT),
+                        );
+                        ui.label(
+                            RichText::new("Agentic Workspace Manager · CLI wsx")
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if widgets::icon_button(
+                            ui,
+                            Icon::Refresh,
+                            "Actualizar todo (Ctrl+R / F5)",
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            actions.push(Action::RefreshAll);
+                        }
+                        if self.any_loading() {
+                            ui.spinner();
+                        }
+                        let hint = self.view.search_hint();
+                        let search_response = ui.add(
+                            egui::TextEdit::singleline(&mut self.search)
+                                .id(search_id())
+                                .hint_text(hint)
+                                .desired_width(300.0),
+                        );
+                        if self.focus_search {
+                            search_response.request_focus();
+                            self.focus_search = false;
+                        }
+                    });
                 });
             });
-            ui.add_space(4.0);
-        });
 
-        egui::Panel::bottom("wsx_status").show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.colored_label(
-                if self.status_error {
-                    ERR_COLOR
-                } else {
-                    MUTED_COLOR
-                },
-                &self.status,
-            );
-            ui.add_space(4.0);
-        });
+        egui::Panel::bottom("ax_status")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SURFACE_DEEP)
+                    .inner_margin(Margin::symmetric(14, 7)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    widgets::status_dot(
+                        ui,
+                        if self.status_error {
+                            theme::ERROR
+                        } else if self.any_loading() {
+                            theme::WARN
+                        } else {
+                            theme::SUCCESS
+                        },
+                        "",
+                    );
+                    ui.label(RichText::new(&self.status).color(if self.status_error {
+                        theme::ERROR
+                    } else {
+                        theme::TEXT_MUTED
+                    }));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.settings_is_dirty() {
+                            ui.colored_label(
+                                theme::WARN,
+                                "Cambios sin guardar en Configuración",
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} workspaces · {} skills · {} MCPs",
+                                    self.workspaces.len(),
+                                    self.skills.len(),
+                                    self.mcps.len()
+                                ))
+                                .small()
+                                .color(theme::TEXT_FAINT),
+                            );
+                        }
+                    });
+                });
+            });
 
-        egui::Panel::left("wsx_nav")
+        egui::Panel::left("ax_nav")
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(18, 20, 26))
+                    .inner_margin(Margin::symmetric(12, 10)),
+            )
             .resizable(false)
-            .default_size(180.0)
+            .default_size(236.0)
             .show(ui, |ui| {
                 self.nav(ui, &mut actions);
             });
 
         if self.view == View::Workspaces {
             if let Some(ws) = &selected_workspace {
-                egui::Panel::right("wsx_detail")
+                egui::Panel::right("ax_detail")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::SURFACE_DEEP)
+                            .inner_margin(Margin::symmetric(14, 12)),
+                    )
                     .resizable(true)
-                    .default_size(480.0)
-                    .size_range(360.0..=760.0)
+                    .default_size(500.0)
+                    .size_range(380.0..=780.0)
                     .show(ui, |ui| {
                         self.workspace_detail(ui, ws, &mut actions);
                     });
             }
         } else if self.view == View::Skills {
             if let Some(skill) = &selected_skill {
-                egui::Panel::right("wsx_detail")
+                egui::Panel::right("ax_detail")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::SURFACE_DEEP)
+                            .inner_margin(Margin::symmetric(14, 12)),
+                    )
                     .resizable(true)
-                    .default_size(420.0)
-                    .size_range(300.0..=700.0)
+                    .default_size(500.0)
+                    .size_range(360.0..=760.0)
                     .show(ui, |ui| {
                         self.skill_detail(ui, skill, &mut actions);
                     });
             }
         }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.render_central(ui, &mut actions);
-        });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin::ZERO))
+            .show(ui, |ui| {
+                self.render_central(ui, &mut actions);
+            });
 
+        self.render_picker(&ctx, &mut actions);
+        self.render_pending_confirmation(&ctx, &mut actions);
         self.handle_actions(actions);
+        self.maybe_save_geometry(&ctx);
     }
 }
 
-fn runtime_label(kind: RuntimeKind) -> &'static str {
+pub(crate) fn runtime_label(kind: RuntimeKind) -> &'static str {
     match kind {
         RuntimeKind::Opencode => "OpenCode",
         RuntimeKind::Codex => "Codex",
         RuntimeKind::Hermes => "Hermes",
-    }
-}
-
-fn status_color(status: McpStatus) -> Color32 {
-    match status {
-        McpStatus::Connected => OK_COLOR,
-        McpStatus::Error => ERR_COLOR,
-        McpStatus::Unverified => WARN_COLOR,
-        McpStatus::Disabled => MUTED_COLOR,
-    }
-}
-
-fn yes_no(value: bool) -> &'static str {
-    if value {
-        "yes"
-    } else {
-        "no"
     }
 }
 
@@ -1377,3 +1613,75 @@ fn open_file(path: &Path) -> std::io::Result<()> {
             .map(|_| ())
     }
 }
+
+fn copy_to_clipboard(text: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let mut child = runtime::hidden_command("clip.exe")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("no se encontró clip.exe para copiar al portapapeles")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .context("no se pudo escribir en el portapapeles")?;
+        }
+        let status = child
+            .wait()
+            .context("falló el proceso de portapapeles")?;
+        if !status.success() {
+            anyhow::bail!("clip.exe terminó con {status}");
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = std::process::Command::new("pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("no se pudo ejecutar pbcopy")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())?;
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            anyhow::bail!("pbcopy terminó con {status}");
+        }
+        Ok(())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        for program in ["xclip", "xsel", "wl-copy"] {
+            let mut cmd = std::process::Command::new(program);
+            if program == "xclip" {
+                cmd.args(["-selection", "clipboard"]);
+            } else if program == "xsel" {
+                cmd.args(["--clipboard", "--input"]);
+            }
+            let mut child = match cmd
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(_) => continue,
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let status = child.wait().ok();
+            if status.is_some_and(|status| status.success()) {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("no se encontró una herramienta de portapapeles (xclip, xsel o wl-copy)")
+    }
+}
+
+#[allow(dead_code)]
+fn _unused_preferences_constant(_: UiPreferences) {}

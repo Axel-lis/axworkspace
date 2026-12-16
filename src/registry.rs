@@ -302,6 +302,57 @@ pub fn find_executable(name: &str) -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticGroup {
+    Environment,
+    Tools,
+    Configuration,
+    Repositories,
+    Skills,
+    Mcps,
+    Runtimes,
+}
+
+impl DiagnosticGroup {
+    pub const ALL: [Self; 7] = [
+        Self::Environment,
+        Self::Tools,
+        Self::Configuration,
+        Self::Repositories,
+        Self::Skills,
+        Self::Mcps,
+        Self::Runtimes,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Environment => "Entorno",
+            Self::Tools => "Herramientas",
+            Self::Configuration => "Configuración",
+            Self::Repositories => "Repositorios",
+            Self::Skills => "Skills",
+            Self::Mcps => "MCPs",
+            Self::Runtimes => "Runtimes",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DiagnosticCheck {
+    pub group: DiagnosticGroup,
+    pub key: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DoctorReport {
+    pub checks: Vec<DiagnosticCheck>,
+    pub raw: String,
+    pub workspaces: usize,
+    pub skills: usize,
+}
+
 /// Diagnóstico verificable: existencia/versiones, sin leer credenciales.
 pub fn doctor(cfg: &Config) -> Result<String> {
     let workspaces = scan_workspaces(cfg).map(|items| items.len()).unwrap_or_default();
@@ -311,54 +362,99 @@ pub fn doctor(cfg: &Config) -> Result<String> {
 
 /// Igual que [`doctor`], reutilizando los contadores de un discovery ya hecho.
 pub(crate) fn doctor_with_counts(cfg: &Config, workspaces: usize, skills: usize) -> Result<String> {
-    let mut report = String::new();
-    let mut push = |key: &str, ok: bool, detail: &str| {
-        report.push_str(&format!(
-            "{} {:<18} {}\n",
-            if ok { "ok" } else { "missing" },
-            key,
-            detail
-        ));
+    Ok(doctor_report(cfg, workspaces, skills)?.raw)
+}
+
+pub(crate) fn doctor_report(
+    cfg: &Config,
+    workspaces: usize,
+    skills: usize,
+) -> Result<DoctorReport> {
+    let mut checks: Vec<DiagnosticCheck> = vec![];
+    let mut push = |group: DiagnosticGroup, key: &str, ok: bool, detail: String| {
+        checks.push(DiagnosticCheck {
+            group,
+            key: key.to_owned(),
+            ok,
+            detail,
+        });
     };
 
     let cfg_path = config::config_path();
     push(
+        DiagnosticGroup::Configuration,
         "config",
         cfg_path.is_file(),
-        &format!(
+        format!(
             "{} (ausente = defaults; WSX_CONFIG la sobrescribe)",
             cfg_path.display()
         ),
     );
-    push("root", cfg.root.is_dir(), &cfg.root.to_string_lossy());
     push(
-        "skills",
-        cfg.skills_dir.is_dir(),
-        &cfg.skills_dir.to_string_lossy(),
+        DiagnosticGroup::Environment,
+        "root",
+        cfg.root.is_dir(),
+        cfg.root.to_string_lossy().into_owned(),
     );
     push(
+        DiagnosticGroup::Environment,
+        "skills",
+        cfg.skills_dir.is_dir(),
+        cfg.skills_dir.to_string_lossy().into_owned(),
+    );
+    push(
+        DiagnosticGroup::Environment,
         "state_dir",
         cfg.state_dir.is_dir(),
-        &cfg.state_dir.to_string_lossy(),
+        cfg.state_dir.to_string_lossy().into_owned(),
     );
 
     for key in ["git", "ssh", "code", "opencode", "codex", "hermes"] {
         match find_executable(key) {
-            Some(path) => push(key, true, &path.to_string_lossy()),
-            None => push(key, false, "no está en PATH"),
+            Some(path) => push(
+                DiagnosticGroup::Tools,
+                key,
+                true,
+                path.to_string_lossy().into_owned(),
+            ),
+            None => push(DiagnosticGroup::Tools, key, false, "no está en PATH".to_owned()),
         }
     }
-    push("rustc", true, env!("RUSTC_VERSION"));
+    push(
+        DiagnosticGroup::Environment,
+        "rustc",
+        true,
+        env!("RUSTC_VERSION").to_owned(),
+    );
 
     for (key, path) in [
         ("opencode config", cfg.opencode_config_path()),
         ("codex config", cfg.codex_config_path()),
     ] {
-        push(key, path.is_file(), &path.to_string_lossy());
+        push(
+            DiagnosticGroup::Configuration,
+            key,
+            path.is_file(),
+            path.to_string_lossy().into_owned(),
+        );
     }
 
-    report.push_str(&format!("workspaces: {workspaces}\nskills: {skills}\n"));
-    Ok(report)
+    let mut raw = String::new();
+    for check in &checks {
+        raw.push_str(&format!(
+            "{} {:<18} {}\n",
+            if check.ok { "ok" } else { "missing" },
+            check.key,
+            check.detail
+        ));
+    }
+    raw.push_str(&format!("workspaces: {workspaces}\nskills: {skills}\n"));
+    Ok(DoctorReport {
+        checks,
+        raw,
+        workspaces,
+        skills,
+    })
 }
 
 #[cfg(test)]

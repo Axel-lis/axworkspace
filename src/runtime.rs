@@ -282,6 +282,53 @@ pub fn open_shell(cwd: &Path) -> Result<u32> {
     }
 }
 
+/// Abre VS Code en el directorio indicado, sin dejar una consola auxiliar visible.
+pub fn open_visual_studio_code(cwd: &Path) -> Result<()> {
+    let executable = find_executable("code")
+        .with_context(|| "Visual Studio Code (`code`) no está en PATH".to_owned())?;
+    let cwd_text = cwd.to_string_lossy();
+    let mut cmd = command_for(&executable, &[cwd_text.as_ref()]);
+    cmd.current_dir(cwd);
+    let status = cmd
+        .status()
+        .with_context(|| format!("no se pudo ejecutar {}", executable.display()))?;
+    if !status.success() {
+        anyhow::bail!(
+            "Visual Studio Code terminó con {} al abrir {}",
+            status,
+            cwd.display()
+        );
+    }
+    Ok(())
+}
+
+/// Abre una URL en el navegador predeterminado, sin consola auxiliar visible.
+pub fn open_url(url: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        hidden_command("rundll32.exe")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(url)
+            .spawn()
+            .with_context(|| format!("no se pudo abrir la URL {url}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .with_context(|| format!("no se pudo abrir la URL {url}"))?;
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .with_context(|| format!("no se pudo abrir la URL {url}"))?;
+    }
+    Ok(())
+}
+
 pub fn resolve_runtime_name(agent: &str) -> Result<RuntimeKind> {
     match agent.trim().to_ascii_lowercase().as_str() {
         "opencode" | "open-code" => Ok(RuntimeKind::Opencode),

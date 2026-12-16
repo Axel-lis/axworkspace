@@ -14,6 +14,8 @@ pub struct SessionRecord {
     pub complexity: String,
     pub task: Option<String>,
     pub context_manifest: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
 }
 
 pub fn now_ms() -> u64 {
@@ -113,6 +115,7 @@ mod tests {
             complexity: "standard".to_owned(),
             task: None,
             context_manifest: None,
+            pid: Some(123),
         };
         let second = SessionRecord {
             timestamp_ms: 2000,
