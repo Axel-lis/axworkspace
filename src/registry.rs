@@ -58,6 +58,16 @@ pub fn scan_workspaces(cfg: &Config) -> Result<Vec<Workspace>> {
     Ok(out)
 }
 
+pub fn find_workspace(cfg: &Config, name: &str) -> Option<Workspace> {
+    scan_workspaces(cfg).ok()?.into_iter().find(|workspace| {
+        workspace.name.eq_ignore_ascii_case(name)
+            || workspace
+                .alias
+                .as_deref()
+                .is_some_and(|alias| alias.eq_ignore_ascii_case(name))
+    })
+}
+
 /// Devuelve el git dir real para un checkout normal o un worktree linkeado.
 fn git_dir_for(dir: &Path) -> Option<PathBuf> {
     let dot_git = dir.join(".git");
@@ -226,10 +236,10 @@ fn read_frontmatter_field(file: &Path, field: &str) -> Option<String> {
     None
 }
 
-/// Busca un ejecutable en PATH (soporta PATHEXT en Windows).
+/// Busca un ejecutable en PATH (soporta PATHEXT en Windows); prefiere `.exe`.
 pub fn find_executable(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    let direct_exts: Vec<String> = if cfg!(windows) {
+    let pathext: Vec<String> = if cfg!(windows) {
         std::env::var("PATHEXT")
             .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned())
             .split(';')
@@ -239,21 +249,31 @@ pub fn find_executable(name: &str) -> Option<PathBuf> {
     } else {
         vec![]
     };
+    let mut candidates = vec![];
     for dir in std::env::split_paths(&path_var) {
         let direct = dir.join(name);
         if direct.is_file() {
-            return Some(direct);
+            candidates.push(direct);
         }
         if cfg!(windows) && !name.contains('.') {
-            for ext in &direct_exts {
+            for ext in &pathext {
                 let candidate = dir.join(format!("{name}{}", ext.to_ascii_lowercase()));
-                if candidate.is_file() {
-                    return Some(candidate);
+                if candidate.is_file() && !candidates.contains(&candidate) {
+                    candidates.push(candidate);
                 }
             }
         }
     }
-    None
+    if cfg!(windows) {
+        if let Some(exe) = candidates.iter().find(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        }) {
+            return Some(exe.clone());
+        }
+    }
+    candidates.into_iter().next()
 }
 
 /// Diagnóstico verificable: existencia/versiones, sin leer credenciales.
@@ -297,13 +317,9 @@ pub fn doctor(cfg: &Config) -> Result<String> {
     }
     push("rustc", true, env!("RUSTC_VERSION"));
 
-    let home = config::home_dir();
     for (key, path) in [
-        (
-            "opencode config",
-            home.join(".config").join("opencode").join("opencode.json"),
-        ),
-        ("codex config", home.join(".codex").join("config.toml")),
+        ("opencode config", cfg.opencode_config_path()),
+        ("codex config", cfg.codex_config_path()),
     ] {
         push(key, path.is_file(), &path.to_string_lossy());
     }

@@ -48,6 +48,9 @@ pub struct Config {
     pub skills_dir: PathBuf,
     /// Estado local de WSX (sesiones, futuros registros). Nunca credenciales.
     pub state_dir: PathBuf,
+    /// Overrides opcionales de configuración de runtimes (si faltan se derivan genéricamente).
+    pub opencode_config: Option<PathBuf>,
+    pub codex_config: Option<PathBuf>,
     /// Mapa opcional workspace -> alias visible.
     pub aliases: BTreeMap<String, String>,
     /// Política por nombre de MCP (base, on-demand, disabled).
@@ -68,12 +71,35 @@ impl Default for Config {
             root,
             skills_dir,
             state_dir,
+            opencode_config: None,
+            codex_config: None,
             aliases: BTreeMap::new(),
             mcp_policies: BTreeMap::new(),
             assignments: Vec::new(),
             pending_skill_review: Vec::new(),
         }
     }
+}
+
+impl Config {
+    pub fn opencode_config_path(&self) -> PathBuf {
+        self.opencode_config
+            .clone()
+            .unwrap_or_else(|| config_home().join("opencode").join("opencode.json"))
+    }
+
+    pub fn codex_config_path(&self) -> PathBuf {
+        self.codex_config
+            .clone()
+            .unwrap_or_else(|| home_dir().join(".codex").join("config.toml"))
+    }
+}
+
+fn config_home() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".config"))
 }
 
 impl Config {
