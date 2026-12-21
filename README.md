@@ -46,6 +46,25 @@ Al lanzar una sesión, AXWorkspace entrega el contexto real al runtime: cwd = di
 
 Atajos: Ctrl+F busca, Ctrl+1..7 cambia de pantalla, Ctrl+R/F5 actualiza y ←/→/↑/↓ se mueven en las listas. El tamaño y la posición de la ventana se recuerdan en `state/ui.json`.
 
+## Instalación en otra computadora Windows
+
+Requisitos:
+
+- Windows 10/11 de 64 bits.
+- Git (opcional pero recomendado: sin él no hay detección de workspaces/worktrees).
+- Rust estable solo si se compila desde el código fuente; con los binarios compilados no hace falta.
+- OpenCode, Codex, Hermes y Engram son **opcionales**: sin ellos AXWorkspace arranca y degrada (runtimes marcados no disponibles, memoria en `DatabaseMissing`), nunca se bloquea.
+
+Procedimiento:
+
+1. Clonar el repositorio o copiar `wsx.exe` y `wsx-cli.exe` ya compilados.
+2. Compilar (opcional, solo desde fuente): `cargo build --release`.
+3. Instalar los binarios en `%USERPROFILE%\.local\bin` (crear la carpeta si no existe), copiando `wsx-cli.exe` como `wsx.com` para que `wsx` resuelva la CLI por `PATHEXT` y `wsx.exe` quede como acceso GUI sin consola. Agregar esa carpeta al PATH de usuario si se quiere invocar desde terminal.
+4. Primer uso: ejecutar `wsx` o `wsx-cli status`. Sin configuración previa se usan defaults derivados del perfil del usuario; la configuración recién se crea al primer guardado desde la GUI.
+5. Configurar en la GUI: carpeta raíz de workspaces, directorio de skills y, si se usa el Board, la ruta de la base Engram local de **ese** equipo (por defecto `~/.engram/engram.db`, solo lectura). Las asociaciones workspace → proyecto Engram se definen por equipo.
+
+AXWorkspace **no sincroniza** configuración, asociaciones ni memorias entre computadoras: cada instalación tiene su `config.toml`, su estado y su base Engram locales. Actualizar = recompilar (o copiar binarios nuevos) y reemplazar los `.exe` en `.local\bin`; la configuración existente se conserva.
+
 ## Configuración y estado
 
 La configuración personal vive fuera del repositorio, por defecto en `%USERPROFILE%\.local\share\wsx\config.toml` (se puede sobrescribir con `WSX_CONFIG`). Sin archivo se usan defaults genéricos e inferidos del entorno. Además de rutas, aliases, políticas MCP y asignaciones, la GUI persiste ahí mismo `favorites`, `default_runtime` y `[preferences]` (densidad visual y confirmación de lanzamientos sensibles), y cada asignación admite `mode = "required" | "on-demand" | "disabled"`. Al guardar desde la GUI se conserva la versión anterior como `config.toml.bak`; como el guardado serializa el TOML canónico, los comentarios manuales solo quedan en esa copia. El estado local vive en `%USERPROFILE%\.local\state\wsx` (sesiones, manifiestos de contexto y geometría de ventana en `ui.json`).

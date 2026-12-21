@@ -1,3 +1,13 @@
 /target
 /.atl/
 /.serena/
+# Evidencia y datos del entorno local: nunca publicar (rutas personales,
+# diagnósticos de Engram, bases o configuración personal).
+/docs/context-board/
+/.engram/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+/config.toml
