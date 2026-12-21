@@ -11,3 +11,29 @@
 *.sqlite
 *.sqlite3
 /config.toml
+*.bak
+config.toml.bak*
+# Documentación local de tareas y evidencia de auditorías: nunca publicar.
+/odd/
+/evidence/
+/audits/
+# Memorias de agentes y manifiestos privados de sesión.
+**/memories/
+**/session-manifest*.json
+# Logs locales.
+*.log
+logs/
+# Credenciales y archivos .env (solo se versiona .env.example sintético).
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+credentials*.json
+# Bases SQLite (WAL/SHM).
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm

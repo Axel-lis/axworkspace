@@ -2,6 +2,7 @@
 name = "wsx"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Agentic Workspace Manager — deterministic orchestration over existing tools"
 
 [[bin]]
