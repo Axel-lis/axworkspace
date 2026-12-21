@@ -109,7 +109,47 @@ pub struct Assignment {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
+pub struct MemoryProtocolConfig {
+    /// Opt-in only. When false, no memory close directive is added to prompts.
+    pub enabled: bool,
+    /// Codex and OpenCode have prompt transport verified by WSX.
+    pub codex_prompt: bool,
+    pub opencode_prompt: bool,
+    /// Hermes receives a manifest environment variable only; prompt delivery is not verified.
+    pub hermes_manifest: bool,
+}
+
+impl Default for MemoryProtocolConfig {
+    fn default() -> Self {
+        Self { enabled: false, codex_prompt: true, opencode_prompt: true, hermes_manifest: false }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct EngramConfig {
+    pub enabled: bool,
+    pub database_path: PathBuf,
+    pub projects: BTreeMap<String, String>,
+    pub board_colors: BTreeMap<String, u8>,
+    pub protocol: MemoryProtocolConfig,
+}
+impl Default for EngramConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            database_path: home_dir().join(".engram").join("engram.db"),
+            projects: BTreeMap::new(),
+            board_colors: BTreeMap::new(),
+            protocol: MemoryProtocolConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct Config {
+    pub engram: EngramConfig,
     /// Directorio que contiene los repositorios/workspaces.
     pub root: PathBuf,
     /// Directorio que contiene las skills (`<dir>/SKILL.md`).
@@ -145,6 +185,7 @@ impl Default for Config {
         let skills_dir = root.join("skills");
         let state_dir = home.join(".local").join("state").join("wsx");
         Self {
+            engram: EngramConfig::default(),
             root,
             skills_dir,
             state_dir,
@@ -280,14 +321,16 @@ pub fn save_to(path: &Path, cfg: &Config) -> Result<()> {
         .unwrap_or("config.toml");
     let tmp_name = format!(".{file_name}.tmp-{}", std::process::id());
     let tmp = path.with_file_name(tmp_name);
-    std::fs::write(&tmp, text)
-        .with_context(|| format!("no se pudo escribir {}", tmp.display()))?;
+    std::fs::write(&tmp, text).with_context(|| format!("no se pudo escribir {}", tmp.display()))?;
     if path.is_file() {
         let backup = path.with_file_name(format!("{file_name}.bak"));
         if let Err(err) = std::fs::copy(path, &backup) {
             let _ = std::fs::remove_file(&tmp);
             return Err(err).with_context(|| {
-                format!("no se pudo crear la copia de seguridad {}", backup.display())
+                format!(
+                    "no se pudo crear la copia de seguridad {}",
+                    backup.display()
+                )
             });
         }
     }
@@ -385,6 +428,42 @@ role = "review"
         let backup = load_from(&base.join("config.toml.bak")).unwrap();
         assert_eq!(backup.favorites, vec!["demo".to_owned()]);
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn board_mapping_and_colors_roundtrip() {
+        let file = temp_file("board");
+        let base = file.parent().unwrap().to_path_buf();
+        let root = base.join("root");
+        let skills = base.join("skills");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&skills).unwrap();
+        let mut cfg = Config { root, skills_dir: skills, state_dir: base.join("state"), ..Config::default() };
+        cfg.engram.projects.insert("demo".into(), "example".into());
+        cfg.engram.board_colors.insert("demo".into(), 3);
+        save_to(&file, &cfg).unwrap();
+        let loaded = load_from(&file).unwrap();
+        assert_eq!(loaded.engram.projects.get("demo").map(String::as_str), Some("example"));
+        assert_eq!(loaded.engram.board_colors.get("demo"), Some(&3));
+        std::fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn memory_protocol_is_opt_in_and_roundtrips_runtime_policies() {
+        let file = temp_file("memory-protocol");
+        let base = file.parent().unwrap().to_path_buf();
+        let mut cfg = Config { root:base.join("root"), skills_dir:base.join("skills"), state_dir:base.join("state"), ..Config::default() };
+        std::fs::create_dir_all(&cfg.root).unwrap();
+        std::fs::create_dir_all(&cfg.skills_dir).unwrap();
+        assert!(!cfg.engram.protocol.enabled);
+        cfg.engram.protocol.enabled = true;
+        cfg.engram.protocol.codex_prompt = true;
+        cfg.engram.protocol.opencode_prompt = false;
+        cfg.engram.protocol.hermes_manifest = true;
+        save_to(&file, &cfg).unwrap();
+        let loaded = load_from(&file).unwrap();
+        assert_eq!(loaded.engram.protocol, cfg.engram.protocol);
+        std::fs::remove_dir_all(base).ok();
     }
 
     #[test]

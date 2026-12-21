@@ -1,8 +1,10 @@
 // WSX — Agentic Workspace Manager: CLI determinística sobre herramientas existentes.
 mod config;
 mod context;
+mod engram;
 mod gui;
 mod mcp;
+mod memory;
 mod registry;
 mod runtime;
 mod session;
@@ -91,8 +93,57 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SessionsCmd,
     },
+    /// Consultas de memoria Engram (solo lectura)
+    Memory {
+        #[command(subcommand)]
+        cmd: MemoryCmd,
+    },
+    /// Snapshot del tablero sin GUI
+    Board {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        metadata_only: bool,
+    },
     /// Interfaz gráfica nativa
     Gui,
+}
+
+#[derive(Subcommand)]
+enum MemoryCmd {
+    Status {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        metadata_only: bool,
+    },
+    Projects {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        metadata_only: bool,
+    },
+    Latest {
+        workspace: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        metadata_only: bool,
+    },
+    History {
+        workspace: String,
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        metadata_only: bool,
+    },
+    Doctor {
+        workspace: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -316,6 +367,11 @@ fn main() -> Result<()> {
                 }
             }
         },
+        Cmd::Memory { cmd } => memory::cli_memory(&cfg, cmd)?,
+        Cmd::Board {
+            json,
+            metadata_only,
+        } => memory::cli_board(&cfg, json, metadata_only)?,
         Cmd::Gui => {
             gui::run(cfg)?;
         }
@@ -380,8 +436,7 @@ pub(crate) fn launch_workspace(
                 owned_args.push("--prompt".to_owned());
                 owned_args.push(manifest.initial_prompt.clone());
             }
-            if let Some(path) =
-                context::persist_opencode_session_config(&cfg.state_dir, &manifest)?
+            if let Some(path) = context::persist_opencode_session_config(&cfg.state_dir, &manifest)?
             {
                 session_config_value = Some(path.to_string_lossy().into_owned());
             }
@@ -398,12 +453,8 @@ pub(crate) fn launch_workspace(
     }
     let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
 
-    let pid = runtime::spawn_in_new_console(
-        &executable,
-        &args,
-        &manifest.working_directory,
-        &envs,
-    )?;
+    let pid =
+        runtime::spawn_in_new_console(&executable, &args, &manifest.working_directory, &envs)?;
     let record = session::SessionRecord {
         timestamp_ms: session::now_ms(),
         workspace: ws.name.clone(),
@@ -440,6 +491,15 @@ fn print_context_summary(manifest: &ContextManifest) {
         println!("remote: {remote}");
     }
     println!("runtime: {}", manifest.runtime);
+    println!("memory protocol configured: {}", manifest.memory_protocol.configured);
+    println!("memory delivery: {:?}", manifest.memory_protocol.delivery);
+    println!("memory project identity verified: {}", manifest.memory_protocol.runtime_identity_verified);
+    if let Some(project) = &manifest.memory_protocol.expected_project {
+        println!("expected Engram project: {project}");
+    }
+    println!("record request: {:?}", manifest.memory_protocol.record_request);
+    println!("agent confirmation: {:?}", manifest.memory_protocol.agent_confirmation);
+    println!("independent verification: {:?}", manifest.memory_protocol.independent_verification);
     println!(
         "complexity: {} | profile: {}",
         manifest.complexity, manifest.profile

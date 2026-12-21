@@ -1,16 +1,19 @@
 //! GUI nativa (egui + eframe): AXWorkspace sobre el núcleo determinístico de WSX.
 //! La CLI sigue llamándose `wsx`; la aplicación gráfica se presenta como AXWorkspace.
+mod board;
+mod presentation;
 mod icons;
 mod theme;
 mod views;
 mod widgets;
 
-use crate::config::{self, Assignment, Config, McpPolicy, SkillMode, UiDensity, UiPreferences};
+use crate::config::{self, Assignment, Config, McpPolicy, MemoryProtocolConfig, SkillMode, UiDensity, UiPreferences};
 use crate::context::{self, Complexity, ContextManifest, Profile};
 use crate::mcp::{self, McpInfo, McpStatus};
 use crate::registry::{self, DoctorReport, Skill, Workspace};
 use crate::runtime::{self, RuntimeInfo, RuntimeKind};
 use crate::session::{self, SessionRecord};
+use crate::memory::MemoryDoctor;
 use anyhow::{Context, Result};
 use eframe::egui::{self, Color32, CornerRadius, Key, Margin, RichText, Stroke};
 use icons::Icon;
@@ -25,6 +28,7 @@ use views::SkillFilter;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
     Workspaces,
+    Board,
     Skills,
     Mcps,
     Runtimes,
@@ -34,8 +38,9 @@ pub(crate) enum View {
 }
 
 impl View {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Workspaces,
+        Self::Board,
         Self::Skills,
         Self::Mcps,
         Self::Runtimes,
@@ -47,6 +52,7 @@ impl View {
     fn label(self) -> &'static str {
         match self {
             Self::Workspaces => "Workspaces",
+            Self::Board => "Board",
             Self::Skills => "Skills",
             Self::Mcps => "MCPs",
             Self::Runtimes => "Runtimes",
@@ -59,6 +65,7 @@ impl View {
     fn icon(self) -> Icon {
         match self {
             Self::Workspaces => Icon::Grid,
+            Self::Board => Icon::List,
             Self::Skills => Icon::Sparkles,
             Self::Mcps => Icon::Plug,
             Self::Runtimes => Icon::Cpu,
@@ -149,6 +156,7 @@ pub(crate) struct SettingsDraft {
     default_runtime: RuntimeKind,
     density: UiDensity,
     confirm_sensitive_launch: bool,
+    memory_protocol: MemoryProtocolConfig,
     new_alias_workspace: String,
     new_alias_value: String,
     new_assignment_skill: String,
@@ -178,6 +186,7 @@ impl SettingsDraft {
             default_runtime: cfg.effective_runtime(),
             density: cfg.preferences.density,
             confirm_sensitive_launch: cfg.preferences.confirm_sensitive_launch,
+            memory_protocol: cfg.engram.protocol.clone(),
             new_alias_workspace: String::new(),
             new_alias_value: String::new(),
             new_assignment_skill: String::new(),
@@ -209,6 +218,7 @@ pub(crate) enum Action {
     RefreshRuntimes,
     RefreshSessions,
     RefreshDoctor,
+    RefreshMemoryDoctor,
     ReloadConfig,
     Preview(LaunchRequest),
     Launch(LaunchRequest),
@@ -288,8 +298,10 @@ fn search_id() -> egui::Id {
 }
 
 pub(crate) struct GuiApp {
+    board: board::Board,
     cfg: Config,
     config_path: PathBuf,
+    config_snapshot: Option<Vec<u8>>,
     view: View,
     search: String,
     workspaces: Vec<Workspace>,
@@ -298,10 +310,12 @@ pub(crate) struct GuiApp {
     runtimes: Vec<RuntimeInfo>,
     sessions: Vec<SessionRecord>,
     doctor: Option<DoctorReport>,
+    memory_doctor: Option<MemoryDoctor>,
     core_error: Option<String>,
     mcp_error: Option<String>,
     sessions_error: Option<String>,
     doctor_error: Option<String>,
+    memory_doctor_error: Option<String>,
     selected_workspace: Option<String>,
     selected_skill: Option<String>,
     launch_runtime: RuntimeKind,
@@ -318,6 +332,7 @@ pub(crate) struct GuiApp {
     runtimes_rx: Option<Receiver<std::result::Result<Vec<RuntimeInfo>, String>>>,
     sessions_rx: Option<Receiver<std::result::Result<Vec<SessionRecord>, String>>>,
     doctor_rx: Option<Receiver<std::result::Result<DoctorReport, String>>>,
+    memory_doctor_rx: Option<Receiver<std::result::Result<MemoryDoctor, String>>>,
     skill_filter: SkillFilter,
     skill_assign_workspace: String,
     skill_assign_mode: SkillMode,
@@ -342,11 +357,11 @@ pub(crate) fn run(cfg: Config) -> Result<()> {
         .with_title("AXWorkspace")
         .with_app_id("axworkspace")
         .with_inner_size([1360.0, 840.0])
-        .with_min_inner_size([1060.0, 680.0]);
+        .with_min_inner_size([720.0, 560.0]);
     if let Some(geometry) = &geometry {
         viewport = viewport
             .with_position([geometry.x, geometry.y])
-            .with_inner_size([geometry.width.max(1060.0), geometry.height.max(680.0)]);
+            .with_inner_size([geometry.width.max(720.0), geometry.height.max(560.0)]);
     }
     let options = eframe::NativeOptions {
         viewport,
@@ -371,8 +386,10 @@ impl GuiApp {
         let launch_runtime = cfg.effective_runtime();
         let applied_density = cfg.preferences.density;
         let mut app = Self {
+            board: board::Board::default(),
             cfg,
             config_path: config::config_path(),
+            config_snapshot: std::fs::read(config::config_path()).ok(),
             view: View::Workspaces,
             search: String::new(),
             workspaces: Vec::new(),
@@ -381,10 +398,12 @@ impl GuiApp {
             runtimes: Vec::new(),
             sessions: Vec::new(),
             doctor: None,
+            memory_doctor: None,
             core_error: None,
             mcp_error: None,
             sessions_error: None,
             doctor_error: None,
+            memory_doctor_error: None,
             selected_workspace: None,
             selected_skill: None,
             launch_runtime,
@@ -401,6 +420,7 @@ impl GuiApp {
             runtimes_rx: None,
             sessions_rx: None,
             doctor_rx: None,
+            memory_doctor_rx: None,
             skill_filter: SkillFilter::All,
             skill_assign_workspace: String::new(),
             skill_assign_mode: SkillMode::Required,
@@ -418,6 +438,11 @@ impl GuiApp {
             applied_density,
             focus_search: false,
         };
+        #[cfg(debug_assertions)]
+        if std::env::var_os("WSX_SYNTHETIC_BOARD_PREVIEW").is_some() {
+            app.view = View::Board;
+            app.board.enable_synthetic_preview();
+        }
         app.spawn_core();
         app.spawn_mcps();
         app.spawn_runtimes();
@@ -435,6 +460,7 @@ impl GuiApp {
             || self.runtimes_rx.is_some()
             || self.sessions_rx.is_some()
             || self.doctor_rx.is_some()
+            || self.memory_doctor_rx.is_some()
     }
 
     fn spawn_core(&mut self) {
@@ -519,10 +545,22 @@ impl GuiApp {
         });
     }
 
+    fn spawn_memory_doctor(&mut self) {
+        if self.memory_doctor_rx.is_some() { return; }
+        let cfg = self.cfg.clone();
+        let (tx, rx) = mpsc::channel();
+        self.memory_doctor_rx = Some(rx);
+        self.memory_doctor_error = None;
+        thread::spawn(move || {
+            let _ = tx.send(Ok(crate::memory::memory_doctor(&cfg, None)));
+        });
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         match poll_slot(&mut self.core_rx) {
             PollState::Done(data) => {
                 self.workspaces = data.workspaces;
+                self.board.invalidate();
                 self.skills = data.skills;
                 self.sessions = data.sessions;
                 self.sessions_error = None;
@@ -618,6 +656,15 @@ impl GuiApp {
             PollState::Pending => {}
         }
 
+        match poll_slot(&mut self.memory_doctor_rx) {
+            PollState::Done(report) => { self.memory_doctor = Some(report); self.memory_doctor_error = None; }
+            PollState::Failed(error) => { self.memory_doctor_error = Some(error); }
+            PollState::Pending => {}
+        }
+
+        if self.view == View::Board || self.board.is_running() {
+            self.board.poll(ctx, &self.cfg, &self.workspaces, self.core_rx.is_none());
+        }
         if self.any_loading() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
@@ -632,6 +679,7 @@ impl GuiApp {
         match config::save_to(&self.config_path, &new_cfg) {
             Ok(()) => {
                 self.cfg = new_cfg;
+                self.config_snapshot = std::fs::read(&self.config_path).ok();
                 self.settings_draft = SettingsDraft::from_config(&self.cfg);
                 self.launch_runtime = self.cfg.effective_runtime();
                 match refresh {
@@ -661,6 +709,7 @@ impl GuiApp {
             Ok(cfg) => {
                 self.cfg = cfg;
                 self.config_path = config::config_path();
+                self.config_snapshot = std::fs::read(&self.config_path).ok();
                 self.settings_draft = SettingsDraft::from_config(&self.cfg);
                 self.launch_runtime = self.cfg.effective_runtime();
                 self.launch_worktree = None;
@@ -712,6 +761,8 @@ impl GuiApp {
                 Action::SetView(view) => {
                     self.view = view;
                     self.search.clear();
+                    if view == View::Board { self.board.invalidate(); }
+                    if view == View::Diagnostics { self.spawn_memory_doctor(); }
                     if view == View::Settings {
                         self.sync_settings_draft_if_clean();
                     }
@@ -758,7 +809,13 @@ impl GuiApp {
                 }
                 Action::RefreshDoctor => {
                     self.spawn_doctor();
+                    self.spawn_memory_doctor();
                     self.set_status("Ejecutando diagnóstico…", false);
+                }
+                Action::RefreshMemoryDoctor => {
+                    self.memory_doctor = None;
+                    self.spawn_memory_doctor();
+                    self.set_status("Actualizando memoria de proyectos…", false);
                 }
                 Action::ReloadConfig => {
                     if self.settings_is_dirty() {
@@ -1066,6 +1123,7 @@ impl GuiApp {
                 Key::Num5,
                 Key::Num6,
                 Key::Num7,
+                Key::Num8,
             ];
             let pressed = ctx.input(|i| {
                 number_keys
@@ -1272,6 +1330,7 @@ impl GuiApp {
             ui.add_space(3.0);
         }
 
+        if ui.available_height() > 130.0 {
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             widgets::show_card(ui, theme::SURFACE, false, |ui| {
                 // bottom_up invierte el orden visual: se agregan al revés.
@@ -1289,6 +1348,7 @@ impl GuiApp {
                 );
             });
         });
+        }
     }
 
     fn render_pending_confirmation(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -1381,12 +1441,46 @@ impl GuiApp {
         }
     }
 
+    fn handle_board_event(&mut self, event: board::Event, actions: &mut Vec<Action>) {
+        match event {
+            board::Event::Open(name) => { actions.push(Action::SelectWorkspace(name)); actions.push(Action::SetView(View::Workspaces)); },
+            board::Event::Favorite(name) => {
+                if self.settings_is_dirty() || std::fs::read(&self.config_path).ok() != self.config_snapshot || config::load_from(&self.config_path).ok().as_ref() != Some(&self.cfg) {
+                    self.set_status("La configuracion cambio; recargala o guarda el borrador antes de fijar.", true);
+                } else { actions.push(Action::ToggleFavorite(name)); }
+            },
+            board::Event::SaveMappings(mappings) => {
+                let mut next = self.cfg.clone(); next.engram.projects = mappings;
+                self.save_board_config(next);
+            },
+            board::Event::SaveColor(name, color) => {
+                let mut next = self.cfg.clone(); next.engram.board_colors.insert(name, color);
+                self.save_board_config(next);
+            }
+        }
+    }
+    fn save_board_config(&mut self, next: Config) {
+        // Never silently overwrite externally modified config or an unsaved settings draft.
+        if self.settings_is_dirty() { self.set_status("Hay cambios pendientes en Configuracion; guardalos o descartalos antes de vincular.", true); return; }
+        if std::fs::read(&self.config_path).ok() != self.config_snapshot { self.set_status("La configuracion cambio externamente; recargala antes de guardar.", true); return; }
+        match config::load_from(&self.config_path) {
+            Ok(current) if current == self.cfg => {
+                if self.persist_config(next, "Preferencias del Board guardadas.".into(), ConfigRefresh::None) { self.board.invalidate(); }
+            }
+            _ => self.set_status("La configuracion cambio externamente; recargala antes de guardar.", true),
+        }
+    }
+
     fn render_central(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         egui::Frame::new()
             .fill(theme::BG)
             .inner_margin(Margin::symmetric(18, 14))
             .show(ui, |ui| match self.view {
                 View::Workspaces => self.render_workspaces(ui, actions),
+                View::Board => {
+                    let event = self.board.render(ui, &self.cfg, &self.workspaces, &self.search);
+                    if let Some(event) = event { self.handle_board_event(event, actions); }
+                },
                 View::Skills => self.render_skills(ui, actions),
                 View::Mcps => self.render_mcps(ui, actions),
                 View::Runtimes => self.render_runtimes(ui, actions),

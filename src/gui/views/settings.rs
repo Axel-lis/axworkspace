@@ -55,6 +55,7 @@ impl SettingsDraft {
             density: self.density,
             confirm_sensitive_launch: self.confirm_sensitive_launch,
         };
+        cfg.engram.protocol = self.memory_protocol.clone();
 
         let mut policies = BTreeMap::new();
         for (name, policy) in &self.mcp_policies {
@@ -86,6 +87,7 @@ impl SettingsDraft {
             || self.default_runtime != cfg.effective_runtime()
             || self.density != cfg.preferences.density
             || self.confirm_sensitive_launch != cfg.preferences.confirm_sensitive_launch
+            || self.memory_protocol != cfg.engram.protocol
     }
 }
 
@@ -432,6 +434,27 @@ impl GuiApp {
                     {
                         actions.push(Action::OpenFolder(self.cfg.state_dir.clone()));
                     }
+                });
+                ui.add_space(10.0);
+
+                widgets::show_card(ui, theme::SURFACE, false, |ui| {
+                    widgets::section_header(
+                        ui,
+                        Icon::Clock,
+                        "Protocolo Engram de cierre",
+                        "Opt-in por AXWorkspace; no instala hooks ni escribe memorias desde WSX",
+                    );
+                    ui.checkbox(
+                        &mut self.settings_draft.memory_protocol.enabled,
+                        "Preparar directiva de registro al cierre",
+                    );
+                    ui.add_enabled_ui(self.settings_draft.memory_protocol.enabled, |ui| {
+                        ui.checkbox(&mut self.settings_draft.memory_protocol.codex_prompt, "Codex · agregar directiva al prompt inicial");
+                        ui.checkbox(&mut self.settings_draft.memory_protocol.opencode_prompt, "OpenCode · agregar directiva al prompt inicial");
+                        ui.checkbox(&mut self.settings_draft.memory_protocol.hermes_manifest, "Hermes · incluir directiva solo en el manifiesto (transporte de prompt no verificado)");
+                    });
+                    ui.label(RichText::new("La directiva pide confirmar el proyecto con mem_current_project y usar mem_session_summary al cierre solo si la sesión actual puede asociarse sin ambigüedad. Activar no equivale a solicitar ni confirmar un registro.").small().color(theme::TEXT_MUTED));
+                    ui.label(RichText::new("WSX no observa resultados de tools: confirmación del agente y verificación independiente permanecen pendientes.").small().color(theme::TEXT_FAINT));
                 });
                 ui.add_space(10.0);
 
@@ -905,3 +928,4 @@ impl GuiApp {
             });
     }
 }
+

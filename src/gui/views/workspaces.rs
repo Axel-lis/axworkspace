@@ -925,6 +925,25 @@ impl GuiApp {
                                 ))
                                 .color(theme::TEXT_MUTED),
                             );
+                            let protocol = &manifest.memory_protocol;
+                            let delivery = match protocol.delivery {
+                                crate::context::MemoryDelivery::Disabled => "deshabilitado",
+                                crate::context::MemoryDelivery::MappingUnresolved => "mapping sin resolver; sin directiva de escritura",
+                                crate::context::MemoryDelivery::PromptDirective => "directiva preparada para prompt",
+                                crate::context::MemoryDelivery::ManifestOnly => "solo manifiesto; prompt no verificado",
+                            };
+                            ui.label(RichText::new(format!(
+                                "Protocolo: configurado={} · directiva preparada={} · manifiesto preparado={} · entrega={delivery}",
+                                protocol.configured, protocol.directive_prepared, protocol.manifest_prepared
+                            )).small().color(theme::TEXT_MUTED));
+                            ui.label(RichText::new(format!(
+                                "Registro solicitado: {:?} · confirmación del agente: {:?} · verificación WSX: {:?}",
+                                protocol.record_request, protocol.agent_confirmation, protocol.independent_verification
+                            )).small().color(theme::TEXT_MUTED));
+                            if let Some(project) = &protocol.expected_project {
+                                ui.label(RichText::new(format!("Proyecto Engram esperado: {project} (identidad runtime aún no verificada)"))
+                                    .small().color(theme::TEXT_FAINT));
+                            }
                             ui.label(
                                 RichText::new(format!(
                                     "MCP base: {} · bajo demanda: {} · deshabilitados: {}",

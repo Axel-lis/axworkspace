@@ -105,6 +105,13 @@ fn common_git_dir(git_dir: &Path) -> PathBuf {
     }
 }
 
+/// Canonical shared Git directory for an existing checkout or linked worktree.
+/// Used only as identity evidence; it does not imply the same Engram project.
+pub(crate) fn git_common_dir_for_workspace(path: &Path) -> Option<PathBuf> {
+    let git_dir = git_dir_for(path)?;
+    std::fs::canonicalize(common_git_dir(&git_dir)).ok()
+}
+
 fn read_branch(head: &Path) -> String {
     let text = std::fs::read_to_string(head).unwrap_or_default();
     let t = text.trim();
@@ -690,6 +697,28 @@ mod tests {
         .unwrap();
         let found = git_dir_for(&worktree).unwrap();
         assert_eq!(read_branch(&found.join("HEAD")), "topic");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn doctor_git_identity_distinguishes_shared_worktree_from_same_basename() {
+        let d = temp_dir("doctor-git-identity");
+        let main = d.join("one/demo");
+        let linked = d.join("one/demo-topic");
+        let other = d.join("two/demo");
+        std::fs::create_dir_all(main.join(".git")).unwrap();
+        std::fs::write(main.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let linked_git = main.join(".git/worktrees/topic");
+        std::fs::create_dir_all(&linked_git).unwrap();
+        std::fs::write(linked_git.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
+        std::fs::write(linked_git.join("commondir"), "../..\n").unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(linked.join(".git"), "gitdir: ../demo/.git/worktrees/topic\n").unwrap();
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        std::fs::write(other.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(main.file_name(), other.file_name());
+        assert_eq!(git_common_dir_for_workspace(&main), git_common_dir_for_workspace(&linked));
+        assert_ne!(git_common_dir_for_workspace(&main), git_common_dir_for_workspace(&other));
         std::fs::remove_dir_all(&d).ok();
     }
 

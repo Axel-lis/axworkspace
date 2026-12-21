@@ -35,6 +35,75 @@ fn check_row(ui: &mut Ui, check: &DiagnosticCheck) {
     });
 }
 
+fn render_memory_doctor_card(ui: &mut Ui, report: Option<&crate::memory::MemoryDoctor>, loading: bool, error: Option<&str>, actions: &mut Vec<Action>) {
+        widgets::show_card(ui, theme::SURFACE, false, |ui| {
+            ui.horizontal(|ui| {
+                widgets::section_header(ui, Icon::Clock, "Memoria de proyectos", "Identidad y cobertura de la fuente Engram configurada; solo metadatos.");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::action_button(ui, Some(Icon::Refresh), "Actualizar memoria", ButtonKind::Ghost, !loading, 0.0, "Consulta SQLite en background; no lee cuerpos ni títulos").clicked() {
+                        actions.push(Action::RefreshMemoryDoctor);
+                    }
+                });
+            });
+            if loading {
+                ui.horizontal(|ui| { ui.spinner(); ui.label("Leyendo metadatos de memoria en segundo plano…"); });
+            } else if let Some(error) = &error {
+                ui.colored_label(theme::ERROR, format!("No se pudo completar el diagnóstico: {error}"));
+            } else if let Some(report) = report {
+                if report.provider_status != crate::memory::State::Ready {
+                    ui.colored_label(theme::WARN, format!("Proveedor: {:?}; la cobertura no se pudo verificar.", report.provider_status));
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("{} identidades Engram", report.engram_identity_count));
+                        ui.separator(); ui.label(format!("{} workspaces vinculados", report.linked_workspace_count));
+                        ui.separator(); ui.label(format!("{} con summaries", report.workspaces_with_summaries));
+                        ui.separator(); ui.label(format!("{} sin summaries", report.workspaces_without_summaries));
+                        ui.separator(); ui.label(format!("{} identidades temporales (heurística)", report.temporary_identity_count));
+                        ui.separator(); ui.label(format!("{} identidades Engram sin vínculo", report.unassociated_engram_projects.len()));
+                        ui.separator(); ui.label(format!("{} discrepancias sesión/proyecto", report.session_project_mismatches));
+                        ui.separator(); ui.label(format!("{} candidatos a fragmentación", report.possible_fragmentation_count));
+                    });
+                    ui.label(RichText::new("Un candidato no demuestra una colisión. No se fusionan identidades ni se reasignan observaciones.").small().color(theme::TEXT_MUTED));
+                    for finding in &report.workspaces {
+                        if finding.status != "Healthy" || finding.shared_mapping_workspaces > 1 {
+                            egui::CollapsingHeader::new(format!("{} · {}", finding.workspace, finding.status))
+                                .id_salt(("memory_workspace_finding", &finding.workspace))
+                                .show(ui, |ui| {
+                                    ui.label(format!("Mapping: {}", finding.mapping.as_deref().unwrap_or("sin vincular")));
+                                    ui.label(format!("Summaries visibles: {}", finding.summary_count.map(|n|n.to_string()).unwrap_or_else(||"no verificable".into())));
+                                    if finding.shared_mapping_workspaces > 1 { ui.label(format!("{} workspaces comparten esta clave; requiere decisión humana.", finding.shared_mapping_workspaces)); }
+                                });
+                        }
+                    }
+                    for identity in &report.identities {
+                        if identity.temporary_heuristic || identity.distinct_directories > 1 {
+                            egui::CollapsingHeader::new(format!("Identidad {} · {} directorios", identity.project, identity.distinct_directories))
+                                .id_salt(("memory_identity_finding", &identity.project))
+                                .show(ui, |ui| {
+                                    ui.label(format!("Sesiones: {} · observaciones visibles: {} · summaries: {} · sesiones sin summary: {}", identity.sessions, identity.observations, identity.summaries, identity.sessions_without_summary));
+                                    if identity.temporary_heuristic { ui.label("La clave parece temporal; es heurística y no implica que sea descartable."); }
+                                    if identity.distinct_directories > 1 { ui.label("Múltiples directorios históricos bajo una identidad. Sin asociación demostrada a worktrees actuales."); }
+                                });
+                        }
+                    }
+                    for mismatch in &report.mismatch_details {
+                        egui::CollapsingHeader::new(format!("Discrepancia: {} → {}", mismatch.session_project, mismatch.observation_project))
+                            .id_salt(("memory_project_mismatch", &mismatch.session_project, &mismatch.observation_project, &mismatch.observation_type))
+                            .show(ui, |ui| {
+                                ui.label(format!("Tipo: {} · directorio: {}", mismatch.observation_type, mismatch.directory_relation));
+                                ui.label(format!("Posible explicación: {}", mismatch.possible_explanation));
+                                ui.label(format!("Confianza: {}. No se inspeccionó contenido ni se cambió la asociación.", mismatch.confidence));
+                            });
+                    }
+                }
+            } else {
+                ui.label("La consulta se inicia al abrir esta vista; no afecta el inicio normal de AXWorkspace.");
+            }
+        });
+        ui.add_space(8.0);
+
+}
+
 impl GuiApp {
     pub(crate) fn render_doctor(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         widgets::page_header(
@@ -84,6 +153,9 @@ impl GuiApp {
                 ui.label("Ejecutando…");
             }
         });
+        ui.add_space(8.0);
+
+        render_memory_doctor_card(ui, self.memory_doctor.as_ref(), self.memory_doctor_rx.is_some(), self.memory_doctor_error.as_deref(), actions);
         ui.add_space(8.0);
 
         if let Some(error) = &self.doctor_error {
@@ -285,5 +357,57 @@ impl GuiApp {
                     });
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{MemoryDoctor, MemoryMismatch, MemoryWorkspaceFinding, State};
+
+    #[test]
+    fn memory_doctor_panel_renders_metadata_and_mismatch_without_app_startup() {
+        let report = MemoryDoctor {
+            schema_version: 1,
+            provider_status: State::Ready,
+            workspace_count: 1,
+            linked_workspace_count: 1,
+            workspaces_with_summaries: 0,
+            workspaces_without_summaries: 1,
+            workspaces: vec![MemoryWorkspaceFinding {
+                workspace: "demo".into(),
+                mapping: Some("demo-memory".into()),
+                status: "NoVisibleSummaries".into(),
+                summary_count: Some(0),
+                shared_mapping_workspaces: 1,
+            }],
+            engram_identity_count: 2,
+            identities: vec![],
+            unassociated_engram_projects: vec![],
+            temporary_identity_count: 0,
+            possible_fragmentation_count: 0,
+            session_project_mismatches: 1,
+            mismatch_details: vec![MemoryMismatch {
+                session_project: "demo".into(),
+                observation_project: "other".into(),
+                observation_type: "decision".into(),
+                directory_relation: "No current workspace/worktree match demonstrated".into(),
+                possible_explanation: "Cross-repository work or mistaken assignment".into(),
+                confidence: "low",
+            }],
+            limitations: vec![],
+        };
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            render_memory_doctor_card(ui, Some(&report), false, None, &mut actions);
+        });
+        assert!(!output.shapes.is_empty());
+        assert!(actions.is_empty());
+        output.textures_delta.clear();
     }
 }
