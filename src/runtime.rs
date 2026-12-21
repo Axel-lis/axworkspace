@@ -201,7 +201,10 @@ fn spawn_via_powershell(
                     || e.eq_ignore_ascii_case("com")
             })
         {
-            let mut line = format!("\"{}\"", executable.display());
+            // cmd /C pela el par de comillas externo de su línea: se envuelve la línea
+            // completa en comillas extra para que ese strip deje `"exe" "args"` intacto
+            // (con rutas con espacios y argumentos Unicode incluidos).
+            let mut line = format!("\"\"{}\"", executable.display());
             for arg in args {
                 // cmd.exe interpreta comillas/% fuera de un quoting perfecto: en esta
                 // rama (shims .cmd/.bat) se neutraliza la entrada del usuario.
@@ -217,6 +220,7 @@ fn spawn_via_powershell(
                 line.push(' ');
                 line.push_str(&format!("\"{safe}\""));
             }
+            line.push('"');
             (PathBuf::from("cmd.exe"), vec!["/C".to_owned(), line])
         } else {
             (
@@ -415,6 +419,175 @@ mod tests {
             windows_shell_path(Path::new("C:/Users/demo/project")),
             std::ffi::OsString::from(r"C:\Users\demo\project")
         );
+    }
+
+    // ponytail: detector por pares conocidos de doble codificación UTF-8→CP1252→UTF-8.
+    // Ã/Â seguidos de U+00A0..U+00BF, o â/Ã/Â seguidos de puntuación CP1252 (bytes
+    // 0x80..0x9F: €, †, ', š, …), son mojibake; el español legítimo no usa esa forma.
+    fn contains_mojibake(text: &str) -> bool {
+        if text.contains('\u{fffd}') {
+            return true;
+        }
+        const CP1252_SPECIALS: &str = "\u{20ac}\u{201a}\u{0192}\u{201e}\u{2026}\u{2020}\u{2021}\u{02c6}\u{2030}\u{0160}\u{2039}\u{0152}\u{017d}\u{2018}\u{2019}\u{201c}\u{201d}\u{2022}\u{2013}\u{2014}\u{02dc}\u{2122}\u{0161}\u{203a}\u{0153}\u{017e}\u{0178}";
+        let chars: Vec<char> = text.chars().collect();
+        chars.windows(2).any(|w| {
+            let (a, b) = (w[0], w[1]);
+            (matches!(a, '\u{00c3}' | '\u{00c2}') && ('\u{00a0}'..='\u{00bf}').contains(&b))
+                || (matches!(a, '\u{00c3}' | '\u{00c2}' | '\u{00e2}')
+                    && CP1252_SPECIALS.contains(b))
+        })
+    }
+
+    #[test]
+    fn mojibake_detector_flags_known_patterns_without_false_positives() {
+        // Fixtures construidos por codepoints: el fuente nunca contiene la corrupción literal.
+        let from = |cs: &[char]| cs.iter().collect::<String>();
+        assert!(contains_mojibake(&format!(
+            "Configuraci{}n",
+            from(&['\u{00c3}', '\u{00b3}'])
+        )));
+        assert!(contains_mojibake(&format!(
+            "Codex {} agregar",
+            from(&['\u{00c2}', '\u{00b7}'])
+        )));
+        assert!(contains_mojibake(&format!(
+            "Elegir{}",
+            from(&['\u{00e2}', '\u{20ac}', '\u{00a6}'])
+        )));
+        assert!(contains_mojibake(&format!(
+            "a{}b",
+            from(&['\u{00e2}', '\u{2020}', '\u{2019}'])
+        )));
+        assert!(contains_mojibake("\u{fffd}"));
+        assert!(!contains_mojibake(
+            "Configuración · sesión … → ⚠ áéíóúüñ ¿¡ «hola» — prueba"
+        ));
+    }
+
+    #[test]
+    fn own_sources_have_no_mojibake_or_question_loss() {
+        fn has_word_question_loss(text: &str) -> bool {
+            let chars: Vec<char> = text.chars().collect();
+            chars.windows(3).any(|w| {
+                w[1] == '?' && w[0].is_alphanumeric() && w[2].is_alphanumeric()
+            })
+        }
+        fn walk(dir: &Path, bad: &mut Vec<PathBuf>) {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(_) => return,
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if name != "target" && name != ".git" {
+                        walk(&path, bad);
+                    }
+                    continue;
+                }
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                if !matches!(ext, "rs" | "md" | "toml") {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    bad.push(path);
+                    continue;
+                };
+                if contains_mojibake(&text) || (ext == "md" && has_word_question_loss(&text)) {
+                    bad.push(path);
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut bad = Vec::new();
+        walk(&root.join("src"), &mut bad);
+        walk(&root.join("docs"), &mut bad);
+        for file in ["README.md", "Cargo.toml", "build.rs"] {
+            let path = root.join(file);
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let is_md = file.ends_with(".md");
+                if contains_mojibake(&text) || (is_md && has_word_question_loss(&text)) {
+                    bad.push(path);
+                }
+            }
+        }
+        assert!(bad.is_empty(), "fuentes propias con mojibake: {bad:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_launch_transport_preserves_unicode() {
+        fn wait_output(path: &Path) -> String {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    if !text.is_empty() {
+                        return text;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timeout esperando fixture en {}",
+                    path.display()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "wsx-utf8-transport-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fixture.ps1");
+        std::fs::write(
+            &script,
+            "[IO.File]::WriteAllText($env:WSX_FIXTURE_OUT, $args[0], [System.Text.UTF8Encoding]::new($false))\n",
+        )
+        .unwrap();
+        let sample = "á é í ó ú ü ñ ¿ ¡ · … → ⚠";
+
+        // Rama .exe: Start-Process directo con -ArgumentList.
+        let out_exe = dir.join("out-exe.txt");
+        let out_exe_text = out_exe.to_string_lossy().into_owned();
+        let script_text = script.to_string_lossy().into_owned();
+        spawn_via_powershell(
+            Path::new("powershell.exe"),
+            &[
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &script_text,
+                sample,
+            ],
+            &dir,
+            &[("WSX_FIXTURE_OUT", &out_exe_text)],
+        )
+        .unwrap();
+        assert_eq!(wait_output(&out_exe), sample);
+
+        // Rama shim .cmd: cmd.exe /C con la línea entrecomillada, como producción.
+        let shim = dir.join("fixture.cmd");
+        std::fs::write(
+            &shim,
+            format!(
+                "@powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                script.display()
+            ),
+        )
+        .unwrap();
+        let out_cmd = dir.join("out-cmd.txt");
+        let out_cmd_text = out_cmd.to_string_lossy().into_owned();
+        spawn_via_powershell(&shim, &[sample], &dir, &[("WSX_FIXTURE_OUT", &out_cmd_text)])
+            .unwrap();
+        assert_eq!(wait_output(&out_cmd), sample);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[cfg(windows)]
